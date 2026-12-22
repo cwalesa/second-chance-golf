@@ -19,7 +19,8 @@ const rgb = (c: RGB, j = 0) => `rgb(${clamp(c[0] + j)},${clamp(c[1] + j)},${clam
 const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
 const mixc = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 
-export const TREE_VARIANTS = 10;
+/** 10 to 12 are autumn crowns: gold oak, copper oak and yellow birch. */
+export const TREE_VARIANTS = 13;
 
 const LOOKS: Record<number, Look> = {
   0: { light: [170, 210, 96], mid: [102, 162, 70], dark: [50, 104, 54], bark: [92, 70, 48], barkLight: [150, 122, 88] },
@@ -29,6 +30,9 @@ const LOOKS: Record<number, Look> = {
   6: { light: [160, 168, 98], mid: [112, 130, 74], dark: [68, 88, 56], bark: [96, 80, 56], barkLight: [140, 118, 90] },
   7: { light: [250, 206, 220], mid: [222, 156, 184], dark: [160, 104, 140], bark: [84, 64, 52], barkLight: [138, 112, 92] },
   8: { light: [196, 214, 112], mid: [138, 176, 84], dark: [78, 118, 62], bark: [226, 222, 208], barkLight: [250, 248, 238] },
+  10: { light: [250, 212, 98], mid: [222, 164, 52], dark: [156, 100, 38], bark: [92, 70, 48], barkLight: [150, 122, 88] },
+  11: { light: [246, 166, 84], mid: [212, 108, 48], dark: [140, 62, 38], bark: [88, 64, 46], barkLight: [144, 116, 86] },
+  12: { light: [252, 226, 116], mid: [226, 190, 74], dark: [162, 126, 48], bark: [226, 222, 208], barkLight: [250, 248, 238] },
   9: { light: [226, 120, 104], mid: [158, 66, 76], dark: [94, 40, 60], bark: [88, 64, 48], barkLight: [144, 116, 86] },
 };
 
@@ -271,10 +275,26 @@ function palm(c: CanvasRenderingContext2D) {
   }
 }
 
+/** A bare tree: a trunk that keeps dividing, each limb thinner than the last. */
 function dead(c: CanvasRenderingContext2D) {
-  const look = LOOKS[0];
-  trunk(c, { ...look, bark: [104, 94, 84], barkLight: [160, 150, 136] }, 8, 70, 4);
-  branches(c, { ...look, bark: [104, 94, 84] }, [[30, 62, 4], [112, 50, 4], [46, 38, 3], [100, 28, 3], [64, 22, 3]]);
+  const bark: RGB = [112, 98, 84], lit: RGB = [168, 154, 136];
+  c.lineCap = 'round';
+  let n = 0;
+  const limb = (x: number, y: number, a: number, len: number, w: number) => {
+    const k = n++, bend = (hash2(k, 3, 88) - 0.5) * 0.5;
+    const mx = x + Math.cos(a) * len * 0.5, my = y + Math.sin(a) * len * 0.5;
+    const ex = mx + Math.cos(a + bend) * len * 0.5, ey = my + Math.sin(a + bend) * len * 0.5;
+    c.strokeStyle = rgb(bark); c.lineWidth = w; c.beginPath(); c.moveTo(x, y); c.quadraticCurveTo(mx, my, ex, ey); c.stroke();
+    if (w > 2.2) { c.strokeStyle = rgb(lit); c.lineWidth = w * 0.3; c.beginPath(); c.moveTo(x - w * 0.25, y); c.quadraticCurveTo(mx - w * 0.25, my, ex - w * 0.2, ey); c.stroke(); }
+    if (w < 1.5 || len < 9) return;
+    const spread = 0.42 + hash2(k, 4, 88) * 0.26;
+    limb(ex, ey, a + bend - spread, len * (0.68 + hash2(k, 5, 88) * 0.12), w * 0.64);
+    limb(ex, ey, a + bend + spread, len * (0.66 + hash2(k, 6, 88) * 0.12), w * 0.62);
+    if (w > 3 && hash2(k, 7, 88) > 0.4) limb(mx, my, a + (hash2(k, 8, 88) > 0.5 ? 0.9 : -0.9), len * 0.55, w * 0.42);
+  };
+  limb(BASE_X, BASE_Y, -Math.PI / 2 + 0.03, 62, 8.5);
+  c.fillStyle = rgb(bark);
+  c.beginPath(); c.ellipse(BASE_X, BASE_Y - 1, 7, 2.8, 0, 0, Math.PI * 2); c.fill();
 }
 
 function blossomFlecks(c: CanvasRenderingContext2D, lobes: Lobe[]) {
@@ -296,9 +316,11 @@ function blossomFlecks(c: CanvasRenderingContext2D, lobes: Lobe[]) {
 /** Build one cached tree sprite. Variants: 0 oak, 1 dark broadleaf, 2 pine, 3 dead, 4 dry, 5 palm, 6 scrub, 7 blossom, 8 birch, 9 maple. */
 /** One cached tree sprite with its chunky ink outline. */
 export function makeTree(v: number): HTMLCanvasElement {
-  return inkOutline(makeTreeRaw(v), 3.4);
+  return inkOutline(makeTreeRaw(v), 2);
 }
-function makeTreeRaw(v: number): HTMLCanvasElement {
+function makeTreeRaw(v0: number): HTMLCanvasElement {
+  // an autumn crown is a summer tree in other colours
+  const v = v0 === 10 || v0 === 11 ? 0 : v0 === 12 ? 8 : v0;
   const [cv, c] = makeCanvas();
   if (v === 3) {
     dead(c);
@@ -310,7 +332,7 @@ function makeTreeRaw(v: number): HTMLCanvasElement {
     rim(c);
     return cv;
   }
-  const look = LOOKS[v] ?? LOOKS[0];
+  const look = LOOKS[v0] ?? LOOKS[0];
   if (v === 2) {
     pine(c, look);
     rim(c);

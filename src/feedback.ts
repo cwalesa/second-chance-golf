@@ -1,6 +1,6 @@
 import type { Game } from './game';
 import { Music } from './music';
-export type Feedback = 'reward' | 'level' | 'build' | 'swing' | 'cup';
+export type Feedback = 'reward' | 'level' | 'build' | 'swing' | 'cup' | 'putt' | 'land' | 'splash' | 'sand' | 'tree' | 'tap' | 'crowd';
 /** Synthesized UI/impact cues, unlocked by a gesture. No network or audio downloads. */
 export class FeedbackPlayer {
   context: AudioContext | null = null;

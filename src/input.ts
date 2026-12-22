@@ -3,9 +3,11 @@ import { Game, fmtMoney } from './game';
 import { Renderer, Overlay, BendUi } from './render';
 import { ITEMS, ItemKind, buildingProblem, isAmenity, isBuilding, itemAt, moveItem, moveProblem, toggleItem } from './items';
 import { lotFor } from './lots';
-import { BRUSH_RADII, EditPlan, PAINT_TOOLS, TOOL_INFO, TileEdit, ToolId, blockReason, brushTiles, mergeEdit, insertBend, bendProblem, moveBendTo, removeBendAt, suggestBend, planBends, routeStats, planMoveCup, planMoveTee, planNewHole, planPaint, planTile, stagedState, endpointProblem, exclusionZones } from './editing';
+import { BRUSH_RADII, FAIRWAY_HALF, MIN_BEND_GAP, Reshape, ShapeId, fairwayHalf, planReshape, sameBends, shapeBends, touchedHoles, worldWith, EditPlan, PAINT_TOOLS, TOOL_INFO, TileEdit, ToolId, blockReason, brushTiles, mergeEdit, bendProblem, moveBendTo, removeBendAt, suggestBend, routeStats, planMoveCup, planMoveTee, planNewHole, planPaint, planTile, stagedState, endpointProblem, exclusionZones } from './editing';
 import { CFG } from './config';
-import { clubDims, Hole, MAX_BENDS, Pt, holeBends, idx, inBounds } from './terrain';
+import { suggestHole } from './layout';
+import { holeQuality } from './quality';
+import { clubDims, Hole, MAX_BENDS, Pt, holeBends, idx, inBounds, validateHole } from './terrain';
 import { clubhouseProblem, relocateProblem, suggestClubhouse } from './wilderness';
 
 export interface Preview {
@@ -19,23 +21,26 @@ export interface Preview {
   limited: boolean;
 }
 
-type Mode = 'none' | 'pan' | 'inspect' | 'paint' | 'place' | 'pinch' | 'hold' | 'handle';
+type Mode = 'draw' | 'none' | 'pan' | 'inspect' | 'paint' | 'place' | 'pinch' | 'hold' | 'handle';
 
 /** Touch gestures: a finger must stay within SLOP pixels to count as a tap or a hold. */
 const SLOP = 10;
-/** How long a finger rests before a drag paints instead of panning. */
-export const HOLD_MS = 320;
-/** A shorter hold picks up a bend handle: long enough to tell a grab from a pan, short enough to feel direct. */
-export const BEND_HOLD_MS = 170;
+/** With a brush in hand one finger paints at once; this short wait only lets a second finger land first, for a pinch. */
+export const PAINT_WAIT_MS = 90;
+/** A second finger landing this long after a stroke began keeps the stroke; sooner, it was the start of a pinch and is taken back. */
+const KEEP_STROKE_MS = 350;
 /** How far above the fingertip a held pin rides on touch screens, in pixels. */
 const BEND_LIFT = 52;
 
-interface BendSnap { pending: EditPlan | null; newBends: Pt[]; tee: Pt | null; cup: Pt | null }
+/** Everything not yet built, so a step can be taken back or done again. */
+interface Snap {
+  tool: ToolId; pending: EditPlan | null; newBends: Pt[]; tee: Pt | null; cup: Pt | null; par: number; auto: boolean; fw: number;
+  batch: Map<number, TileEdit>; kinds: Map<number, ToolId>; tools: Map<ToolId, number>; cost: number;
+}
 interface BendDrag {
-  kind: 'tee' | 'cup' | 'bend';
+  kind: 'tee' | 'cup' | 'bend' | 'mid';
   i: number;
   touch: boolean;
-  /** Touch: true once the hold finished. Mouse: immediately. */
   engaged: boolean;
   moved: boolean;
   /** The layout changed during this drag, so aborting must restore it. */
@@ -53,7 +58,7 @@ interface BendDrag {
   problem: string | null;
   ptr: Pt;
   grabOff: Pt;
-  snap: BendSnap;
+  snap: Snap;
   panAt?: number;
 }
 
@@ -67,7 +72,7 @@ function distToSegment(p: Pt, a: Pt, b: Pt, r: number): number {
 export class Editor {
   tool: ToolId;
   brush: number;
-  overlay: Overlay = { bendUi: null, tool: 'inspect', hoverTiles: [], changed: new Set(), blocked: new Set(), staged: new Set(), stagedKind: new Map(), tooExpensive: false, hoverPt: null, parcel: null, buildTee: null, buildLine: null, ghost: null, club: null, hint: null, hold: null, bGhost: null };
+  overlay: Overlay = { bendUi: null, tool: 'inspect', hoverTiles: [], changed: new Set(), blocked: new Set(), staged: new Set(), stagedKind: new Map(), tooExpensive: false, hoverPt: null, parcel: null, buildTee: null, buildLine: null, ghost: null, club: null, hint: null, bGhost: null, plan: null, ring: null, loupe: null };
   /** Parcel picked with the Land tool. */
   parcel: { col: number; row: number } | null = null;
   /** A tee, cup, dogleg or new-hole plan waiting for the player to confirm. */
@@ -83,6 +88,13 @@ export class Editor {
   private buildCup: Pt | null = null;
   /** The par chosen for the next new hole, picked before or after placing it. */
   newPar = 4;
+  /** Until a par is picked by hand, a new hole takes the par that suits its length. */
+  parAuto = true;
+  /** Fairway half-width for the next new hole. */
+  newFw = FAIRWAY_HALF.normal;
+  /** Steps taken since the last Build, and steps taken back: Undo and Redo walk these before touching built work. */
+  private steps: Snap[] = [];
+  private undone: Snap[] = [];
   /** Turning points on the new hole being planned. */
   newBends: Pt[] = [];
   /** Called after a plan is built, so the interface can offer a quick Undo. */
@@ -187,6 +199,8 @@ export class Editor {
   private panVy = 0;
   private panT = 0;
   private glide = 0;
+  /** Two fingers tapped together take the last step back. */
+  private twoTap = { t: 0, moved: false };
   private lastTap = { t: 0, x: 0, y: 0 };
   /** Let the map keep drifting after a flick, slowing to a stop. */
   private startGlide() {
@@ -215,8 +229,12 @@ export class Editor {
     this.tool = game.settings.tool;
     this.brush = game.settings.brush;
     // the bend handles are read fresh every frame, so they can never fall out of step with the plan
+    Object.defineProperty(this.overlay, 'plan', { get: () => this.proposal, enumerable: true, configurable: true });
     Object.defineProperty(this.overlay, 'bendUi', { get: () => this.bendUi(), enumerable: true, configurable: true });
     canvas.addEventListener('pointerdown', (e) => this.down(e));
+    // messages step aside while a finger is on the map
+    canvas.addEventListener('pointerdown', () => document.body.classList.add('map-touched'));
+    for (const n of ['pointerup', 'pointercancel']) window.addEventListener(n, () => document.body.classList.toggle('map-touched', this.pointers.size > 0));
     canvas.addEventListener('pointermove', (e) => this.move(e));
     canvas.addEventListener('pointerup', (e) => this.up(e));
     canvas.addEventListener('pointercancel', (e) => this.cancelPointer(e));
@@ -278,7 +296,7 @@ export class Editor {
   }
   focusHole() {
     const h = this.game.hole(this.game.selectedHole);
-    if (h) this.focusPoints([h.tee, h.cup, h.bend]);
+    if (h) this.focusPoints([h.tee, h.cup, ...holeBends(h)]);
   }
   /** Zoom and centre so every given tile is on screen, clear of the panels. */
   focusPoints(pts: Pt[], maxZoom = 0.95) {
@@ -288,17 +306,26 @@ export class Editor {
     const spanX = Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x)) + 240;
     const spanY = Math.max(...points.map((p) => p.y)) - Math.min(...points.map((p) => p.y)) + 130;
     // never so far out that the ground switches to the flat overview while building
-    const zoom = Math.max(0.45, Math.min(maxZoom, width / spanX, Math.max(120, height) / spanY));
-    this.r.focus((Math.min(...pts.map((p) => p.x)) + Math.max(...pts.map((p) => p.x))) / 2 + 0.5, (Math.min(...pts.map((p) => p.y)) + Math.max(...pts.map((p) => p.y))) / 2 + 0.5, zoom, this.game.world);
+    const zoom = Math.max(Renderer.OVERVIEW_ZOOM + 0.01, Math.min(maxZoom, width / spanX, Math.max(120, height) / spanY));
+// the middle of what is seen, not of the map square: across the screen runs x - y, down it x + y
+    const mid = (v: number[]) => (Math.min(...v) + Math.max(...v)) / 2;
+    const across = mid(pts.map((p) => p.x - p.y)), down = mid(pts.map((p) => p.x + p.y));
+    this.r.focus((down + across) / 2 + 0.5, (down - across) / 2 + 0.5, zoom, this.game.world);
   }
   setTool(t: ToolId) {
+    if (this.batch.size && (t === 'build' || t === 'bend' || t === 'tee' || t === 'cup')) {
+      this.game.notify('info', 'Build or cancel your painting first, then work on the hole.');
+      return;
+    }
+    if (t !== this.tool && !this.batch.size) { this.steps = []; this.undone = []; }
     // Picking anything that edits the course starts designing: the business clock holds until the player resumes.
     // Decorating, placing buildings and repairing turf are not design changes: guests keep playing while you do them.
     if (t !== 'inspect' && t !== 'pan' && t !== 'decor' && t !== 'repair') this.game.enterDesign();
     if (t !== 'decor' && this.bGhost) { this.bGhost = null; this.syncGhost(); }
     if (t !== 'decor' && this.relocClub) this.cancelClub();
     this.cancelStroke();
-    if (this.pending && !(t === 'build' && this.tool === 'build')) this.clearPending();
+    if (this.pending && !(t === 'build' && this.tool === 'build')) { this.clearPending(); this.steps = []; this.undone = []; }
+    if (t === 'build' && this.tool !== 'build') { this.parAuto = true; this.newFw = FAIRWAY_HALF.normal; }
     if (t !== 'build') { this.buildTee = null; this.buildCup = null; this.newBends = []; this.overlay.buildTee = null; this.overlay.buildLine = null; this.overlay.exclude = null; this.moveEnd = null; }
     else if (!this.buildTee) this.overlay.exclude = exclusionZones(this.game.world, 'tee');
     this.selBend = -1;
@@ -307,6 +334,7 @@ export class Editor {
     this.overlay.tool = t;
     this.updateHover();
     this.onChange();
+    if (t === 'bend') this.keepInView(this.routePoints()); // the hole to shape comes to the player
   }
   setBrush(b: number) {
     this.brush = b;
@@ -358,6 +386,9 @@ export class Editor {
       const at = planCentre(this.game.world, p);
       if (at) this.r.cost(at.x, at.y, p.cost);
       this.discard();
+      // the hole just worked on stays in hand, and the tools come back
+      if (p.newHole) this.selectHole(p.newHole.id);
+      if (p.newHole || p.hole) this.setTool('pan');
       this.onBuilt(p.label, p.cost);
     }
     else this.onChange();
@@ -370,6 +401,8 @@ export class Editor {
     this.batchTools.clear();
     this.strokeUndo.clear();
     this.batchCost = 0;
+    this.steps = [];
+    this.undone = [];
     this.limited = false;
     this.rev++;
     this.clearPending();
@@ -385,8 +418,43 @@ export class Editor {
     this.updateHover();
     this.onChange();
   }
-  /** Undo: first discards unbuilt changes, otherwise steps back through built ones. */
+  private snap(): Snap {
+    return { tool: this.tool, pending: this.pending, newBends: this.newBends.map((b) => ({ ...b })), tee: this.buildTee, cup: this.buildCup, par: this.newPar, auto: this.parAuto, fw: this.newFw,
+      batch: new Map(this.batch), kinds: new Map(this.stageKinds), tools: new Map(this.batchTools), cost: this.batchCost };
+  }
+  /** Remember how things stand, just before a step changes them. */
+  private mark(s: Snap = this.snap()) {
+    this.steps.push(s);
+    if (this.steps.length > 60) this.steps.shift();
+    this.undone = [];
+  }
+  private restore(s: Snap) {
+    this.batch.clear();
+    for (const [i, e] of s.batch) this.batch.set(i, e);
+    this.stageKinds = new Map(s.kinds);
+    this.batchTools = new Map(s.tools);
+    this.batchCost = s.cost;
+    this.newPar = s.par; this.parAuto = s.auto; this.newFw = s.fw;
+    this.restoreRoute(s);
+    this.selBend = -1;
+    this.moveEnd = null;
+    this.overlay.buildTee = this.buildTee;
+    if (this.tool === 'build') this.overlay.exclude = this.pending ? null : exclusionZones(this.game.world, this.buildTee ? 'green' : 'tee');
+    this.syncStagedOverlay();
+    this.updateHover();
+    this.onChange();
+  }
+  get canUndo() { return this.steps.length > 0 || !!this.proposal || (!this.buildStarted && this.game.undoStack.length > 0); }
+  get canRedo() { return this.undone.length > 0 || (!this.proposal && !this.buildStarted && this.game.redoStack.length > 0); }
+  /** Undo: steps back through unbuilt work first, one stroke or move at a time, then through built work. */
   undo(): boolean {
+    this.cancelStroke();
+    const step = this.steps.pop();
+    if (step) {
+      this.undone.push(this.snap());
+      this.restore(step);
+      return true;
+    }
     if (this.proposal) {
       this.discard();
       this.game.notify('info', 'Unbuilt changes discarded.');
@@ -404,6 +472,12 @@ export class Editor {
     return ok;
   }
   redo(): boolean {
+    const step = this.undone.pop();
+    if (step) {
+      this.steps.push(this.snap());
+      this.restore(step);
+      return true;
+    }
     if (this.proposal) return false;
     const ok = this.game.redo();
     this.onChange();
@@ -416,7 +490,7 @@ export class Editor {
     this.confirm();
   }
   private newHolePlan(tee: Pt, cup: Pt) {
-    return planNewHole(this.game.world, this.game.nextHoleId(), tee, cup, { par: this.newPar, bends: this.newBends });
+    return planNewHole(this.game.world, this.game.nextHoleId(), tee, cup, { par: this.parAuto ? undefined : this.newPar, bends: this.newBends, fw: this.newFw });
   }
   /** Re-plan the pending new hole after its par or turning points changed. */
   private replanNew() {
@@ -447,7 +521,8 @@ export class Editor {
     if (this.tool === 'bend') {
       const hole = this.game.hole(this.game.selectedHole);
       if (!hole) return null;
-      return { hole, tee: hole.tee, cup: hole.cup, bends: this.pending?.hole ? holeBends(this.pending.hole.after) : holeBends(hole) };
+      const at = this.pending?.hole?.after ?? hole;
+      return { hole, tee: at.tee, cup: at.cup, bends: holeBends(at) };
     }
     return null;
   }
@@ -462,16 +537,17 @@ export class Editor {
       if (why) this.newBends = prev;
       return why;
     }
-    const plan = planBends(this.game.world, c.hole, bends);
-    if (!plan) {
-      this.pending = null;
-      this.overlay.ghost = null;
-      this.overlay.hoverTiles = [];
-      this.overlay.changed = new Set();
-    } else {
-      this.pending = plan;
-      this.showPlan(plan, []);
-    }
+    return this.reshape({ bends });
+  }
+  /** Change the standing hole being shaped, on top of what is already proposed for it. Returns why not, or null. */
+  private reshape(to: Reshape): string | null {
+    const hole = this.game.hole(this.game.selectedHole);
+    if (!hole) return 'Build a hole first.';
+    const at = this.pending?.hole?.after ?? hole;
+    const plan = planReshape(this.game.world, hole, { tee: at.tee, cup: at.cup, bends: holeBends(at), fw: fairwayHalf(at), par: at.par, ...to });
+    if (typeof plan === 'string') return plan;
+    if (!plan) this.clearPending();
+    else { this.pending = plan; this.showPlan(plan, []); }
     this.rev++;
     this.preview = null;
     this.onChange();
@@ -488,18 +564,29 @@ export class Editor {
       par: this.pending?.hole?.after.par ?? this.pending?.newHole?.par ?? c.hole?.par ?? this.newPar,
       cost: this.pending?.cost ?? 0,
       legs: stats.legs, total: stats.total,
-      selected: this.selBend, movable: !!c.hole ? 'bends' : 'all',
+      selected: this.selBend, mids: this.mids(c),
       drag: d ? { kind: d.kind, i: d.i, engaged: d.engaged, tip: d.tip, tile: d.tile, problem: d.problem, attempt: d.attempt, touch: d.touch, since: d.t0 } : null,
       settle: this.settle,
     };
   }
+  /** The middle of every leg long enough to take another bend. */
+  private mids(c: { tee: Pt; cup: Pt; bends: Pt[] }): { i: number; at: Pt }[] {
+    if (c.bends.length >= MAX_BENDS) return [];
+    const pts = [c.tee, ...c.bends, c.cup];
+    const out: { i: number; at: Pt }[] = [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= MIN_BEND_GAP * 3) out.push({ i, at: { x: (a.x + b.x) / 2 + 0.5, y: (a.y + b.y) / 2 + 0.5 } });
+    }
+    return out;
+  }
   /** The tee, green or bend whose visible pin is under this screen point, using the same geometry the renderer draws. */
-  private handleAt(p: Pt): { kind: 'tee' | 'cup' | 'bend'; i: number; tile: Pt } | null {
+  private handleAt(p: Pt): { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; tile: Pt } | null {
     const c = this.routeCtx();
     if (!c) return null;
     const reach = this.touch ? 34 : 20;
-    const pts: { kind: 'tee' | 'cup' | 'bend'; i: number; tile: Pt }[] = c.bends.map((b, i) => ({ kind: 'bend' as const, i, tile: b }));
-    if (!c.hole) pts.push({ kind: 'tee', i: 0, tile: c.tee }, { kind: 'cup', i: 0, tile: c.cup });
+    const pts: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; tile: Pt }[] = c.bends.map((b, i) => ({ kind: 'bend' as const, i, tile: b }));
+    pts.push({ kind: 'tee', i: 0, tile: c.tee }, { kind: 'cup', i: 0, tile: c.cup });
     let best: (typeof pts)[number] | null = null;
     let bestD = reach;
     for (const q of pts) {
@@ -507,9 +594,14 @@ export class Editor {
       const d = distToSegment(p, g.head, g.base, g.r);
       if (d < bestD) { bestD = d; best = q; }
     }
+    for (const m of this.mids(c)) {
+      const g = this.r.toScreen(m.at.x, m.at.y);
+      const d = Math.hypot(p.x - g.x, p.y - g.y);
+      if (d < (this.touch ? 28 : 16) && d - 12 < bestD) { bestD = d - 12; best = { kind: 'mid', i: m.i, tile: { x: Math.floor(m.at.x), y: Math.floor(m.at.y) } }; }
+    }
     return best ? { ...best, tile: { ...best.tile } } : null;
   }
-  private beginDrag(p: Pt, h: { kind: 'tee' | 'cup' | 'bend'; i: number; tile: Pt }, touch: boolean) {
+  private beginDrag(p: Pt, h: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; tile: Pt }, touch: boolean) {
     const base = this.r.toScreen(h.tile.x + 0.5, h.tile.y + 0.5);
     const t0 = performance.now();
     this.settle = null;
@@ -517,21 +609,13 @@ export class Editor {
       kind: h.kind, i: h.i, touch, engaged: false, moved: false, dirty: false, t0, moveAt: 0,
       tip: { x: h.tile.x + 0.5, y: h.tile.y + 0.5 }, tile: { ...h.tile }, cur: { ...h.tile }, tried: { ...h.tile }, attempt: null, problem: null,
       ptr: p, grabOff: { x: base.x - p.x, y: base.y - p.y },
-      snap: { pending: this.pending, newBends: this.newBends.map((b) => ({ ...b })), tee: this.buildTee, cup: this.buildCup },
+      snap: this.snap(),
     };
-    if (touch) {
-      // a brief hold picks the handle up; moving first means the finger wanted to pan the map
-      this.overlay.hold = { x: p.x, y: p.y, t0, ms: BEND_HOLD_MS };
-      this.holdTimer = window.setTimeout(() => {
-        this.holdTimer = null;
-        if (this.mode === 'handle' && this.pointers.size === 1) this.engageDrag();
-      }, BEND_HOLD_MS);
-    } else this.engageDrag();
+    this.engageDrag(); // a pin is picked up the moment it is touched: with a hole in hand, two fingers move the map
   }
   private engageDrag() {
     const d = this.drag;
     if (!d || d.engaged) return;
-    this.overlay.hold = null;
     d.engaged = true;
     d.t0 = performance.now();
     if (d.kind === 'bend') this.selBend = d.i;
@@ -569,7 +653,15 @@ export class Editor {
     let why: string | null;
     if (d.tile.x === t.x && d.tile.y === t.y) why = null;
     else if (!inBounds(this.game.world, t.x, t.y)) why = 'That is off the property.';
+    else if (d.kind === 'mid') {
+      // the plus sign becomes a real bend as soon as it reaches ground that takes one
+      const next = c.bends.map((b) => ({ ...b }));
+      next.splice(d.i, 0, { ...t });
+      why = bendProblem(this.game.world, c.tee, c.cup, next, d.i, t) ?? this.applyBends(next);
+      if (!why) { d.kind = 'bend'; this.selBend = d.i; }
+    }
     else if (d.kind === 'bend') why = bendProblem(this.game.world, c.tee, c.cup, c.bends, d.i, t) ?? this.applyBends(moveBendTo(c.bends, d.i, t));
+    else if (c.hole) why = this.reshape(d.kind === 'tee' ? { tee: t } : { cup: t });
     else {
       const was = { tee: this.buildTee, cup: this.buildCup };
       if (d.kind === 'tee') this.buildTee = t; else this.buildCup = t;
@@ -607,13 +699,13 @@ export class Editor {
     if (!d) return;
     this.stopHold();
     cancelAnimationFrame(this.dragRaf);
-    if (d.engaged && d.dirty) this.restoreSnap(d.snap);
+    if (d.engaged && d.dirty) this.restoreRoute(d.snap);
     this.drag = null;
     this.settle = null;
     if (this.mode === 'handle') this.mode = 'none';
     this.onChange();
   }
-  private restoreSnap(s: BendSnap) {
+  private restoreRoute(s: Snap) {
     this.buildTee = s.tee;
     this.buildCup = s.cup;
     this.newBends = s.newBends.map((b) => ({ ...b }));
@@ -621,7 +713,7 @@ export class Editor {
     this.rev++;
     if (s.pending) this.showPlan(s.pending, []);
     else { this.overlay.ghost = null; this.overlay.hoverTiles = []; this.overlay.changed = new Set(); }
-    if (s.pending?.newHole) { this.overlay.buildTee = s.tee; this.overlay.buildLine = s.tee && s.cup ? { from: s.tee, to: s.cup } : null; }
+    this.overlay.buildLine = s.pending?.newHole && s.tee && s.cup ? { from: s.tee, to: s.cup } : null;
   }
   /** Finger or mouse released. A drag keeps the proposed layout (or glides back from an invalid spot); a plain tap only selects. */
   private finishDrag() {
@@ -630,6 +722,8 @@ export class Editor {
     cancelAnimationFrame(this.dragRaf);
     this.drag = null;
     if (!d) return;
+    if (d.dirty) this.mark(d.snap);
+    if (d.kind === 'mid' && !d.moved) { this.bendAt(d.i, d.tile); return; }
     if (d.engaged && (d.moved || d.dirty)) {
       const to = { x: d.tile.x + 0.5, y: d.tile.y + 0.5 };
       this.settle = { kind: d.kind, i: d.i, from: d.tip, to, t0: performance.now(), dur: d.problem ? 300 : 150 };
@@ -638,20 +732,34 @@ export class Editor {
     } else if (d.kind === 'bend') this.selBend = d.i;
     this.onChange();
   }
+  /** Put a bend into leg `i` at this tile, selected and ready to drag. */
+  private bendAt(i: number, t: Pt) {
+    const c = this.routeCtx();
+    if (!c) return;
+    const next = c.bends.map((b) => ({ ...b }));
+    next.splice(i, 0, { ...t });
+    const s = this.snap();
+    const why = bendProblem(this.game.world, c.tee, c.cup, next, i, t) ?? this.applyBends(next);
+    if (why) { this.game.notify('bad', why); return; }
+    this.mark(s);
+    this.selBend = i;
+    this.r.pulse(t.x + 0.5, t.y + 0.5);
+    this.onChange();
+  }
   /** Tap on empty ground: the Dogleg tool adds a bend there; anywhere else it just lets go of the selection. */
   private tapRoute(t: Pt): boolean {
     const c = this.routeCtx();
     if (!c) return false;
-    if (this.tool !== 'bend') { this.selBend = -1; this.onChange(); return true; }
-    if (c.bends.length >= MAX_BENDS) { this.selBend = -1; this.game.notify('bad', `A hole can have up to ${MAX_BENDS} bends. Move or remove one.`); this.onChange(); return true; }
-    const why = bendProblem(this.game.world, c.tee, c.cup, c.bends, -1, t);
-    if (why) { this.game.notify('bad', why); return true; }
-    const next = insertBend(c.tee, c.bends, c.cup, t);
-    const fail = this.applyBends(next);
-    if (fail) { this.game.notify('bad', fail); return true; }
-    this.selBend = next.findIndex((b) => b.x === t.x && b.y === t.y);
-    this.r.pulse(t.x + 0.5, t.y + 0.5);
+    // another hole's ground: shape that one instead, unless this one has unbuilt changes
+    const w = this.game.world, z = w.zone[idx(w, t.x, t.y)];
+    if (c.hole && z && z !== c.hole.id && !this.pending) { this.selectHole(z); this.r.pulse(t.x + 0.5, t.y + 0.5); this.keepInView(this.routePoints()); return true; }
+    this.selBend = -1;
+    this.onChange();
     return true;
+  }
+  private routePoints(): Pt[] {
+    const c = this.routeCtx();
+    return c ? [c.tee, ...c.bends, c.cup] : [];
   }
   /** True while a finger or the mouse is down on the map, or a handle is held: the camera must not move then. */
   get interacting() {
@@ -667,20 +775,19 @@ export class Editor {
         const g = this.r.pinGeom({ x: q.x + 0.5, y: q.y + 0.5 });
         return g.base.x < ins.l + 14 || g.base.x > this.r.cw - ins.r - 14 || g.head.y - g.r < ins.t || g.base.y > this.r.ch - ins.b - 6;
       });
-      if (hidden && (this.shaping || this.buildTee)) this.focusPoints(pts, Math.max(0.45, Math.min(0.95, this.r.cam.zoom)));
+      if (hidden && (this.shaping || this.buildTee)) this.focusPoints(pts, Math.min(0.95, Math.max(0.45, this.r.cam.zoom)));
     }, 280);
   }
-  /** Painted ground waiting to be built: if it is off screen or under the panel, slide the map (without zooming) so it shows above the panel. */
-  private keepAreaInView(tries = 0) {
+  /** The build bar has just risen over the last stroke: lift the map by exactly that much. Otherwise the map is the player's to move. */
+  private keepStrokeInView(at: Pt, tries = 0) {
     window.setTimeout(() => {
-      if (this.interacting) { if (tries < 8) this.keepAreaInView(tries + 1); return; }
-      if (!this.batch.size) return;
-      const w = this.game.world, ins = this.r.insets;
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const i of this.batch.keys()) { const x = i % w.w, y = Math.floor(i / w.w); x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1); }
-      const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => this.r.toScreen(x, y));
-      const hidden = corners.some((c) => c.x < ins.l + 8 || c.x > this.r.cw - ins.r - 8 || c.y < ins.t + 8 || c.y > this.r.ch - ins.b - 8);
-      if (hidden) this.r.focus((x0 + x1) / 2, (y0 + y1) / 2, this.r.cam.zoom, w);
+      if (this.interacting) { if (tries < 8) this.keepStrokeInView(at, tries + 1); return; }
+      const r = this.r, ins = r.insets;
+      const over = r.toScreen(at.x + 0.5, at.y + 0.5).y - (r.ch - ins.b - 30);
+      if (!this.batch.size || over <= 0) return;
+      const cx = (ins.l + r.cw - ins.r) / 2, cy = (ins.t + r.ch - ins.b) / 2;
+      const c = r.toWorld(cx, cy + over);
+      r.focus(c.x, c.y, r.cam.zoom, this.game.world);
     }, 300);
   }
   /** Add a bend in the middle of the longest leg, ready to drag. */
@@ -689,8 +796,10 @@ export class Editor {
     if (!c) return;
     const r = suggestBend(this.game.world, c.tee, c.cup, c.bends);
     if (typeof r === 'string') { this.game.notify('bad', r); return; }
+    const s = this.snap();
     const fail = this.applyBends(r.bends);
     if (fail) { this.game.notify('bad', fail); return; }
+    this.mark(s);
     this.selBend = r.index;
     const p = r.bends[r.index];
     this.r.pulse(p.x + 0.5, p.y + 0.5);
@@ -701,19 +810,88 @@ export class Editor {
   removeSelectedBend() {
     const c = this.routeCtx();
     if (!c || this.selBend < 0 || this.selBend >= c.bends.length) return;
+    const s = this.snap();
     const fail = this.applyBends(removeBendAt(c.bends, this.selBend));
     if (fail) { this.game.notify('bad', fail); return; }
+    this.mark(s);
     this.selBend = -1;
     this.onChange();
   }
-  /** Remove every bend from the preview. */
-  straighten() {
-    const c = this.routeCtx();
-    if (!c || !c.bends.length) return;
-    const fail = this.applyBends([]);
-    if (fail) { this.game.notify('bad', fail); return; }
+  private ideas = 0;
+  /** New hole: lay out a good one on open land, ready to adjust. Asking again gives another idea. */
+  suggest() {
+    if (this.tool !== 'build') return;
+    // a tee the player put down is kept; one that came from the last idea is not
+    const own = this.buildTee && !this.buildCup ? this.buildTee : null;
+    const f = suggestHole(this.game.world, this.game.nextHoleId(), { par: this.parAuto ? undefined : this.newPar, tee: own, fw: this.newFw, seed: this.ideas++ });
+    if (!f) { this.game.notify('bad', own ? 'No good hole starts from that tee. Try another spot for it.' : 'No room for that hole on your land. Try a shorter par, or buy land.'); return; }
+    const s = this.snap(), was = { tee: this.buildTee, cup: this.buildCup, bends: this.newBends };
+    this.buildTee = f.tee; this.buildCup = f.cup; this.newBends = f.bends;
+    const why = this.tryReplan();
+    if (why) { this.buildTee = was.tee; this.buildCup = was.cup; this.newBends = was.bends; this.game.notify('bad', why); return; }
+    this.mark(s);
+    this.overlay.exclude = null;
     this.selBend = -1;
+    this.focusPoints([f.tee, ...f.bends, f.cup]);
     this.onChange();
+  }
+  /** Give the hole a ready-made shape between its tee and green. */
+  setShape(shape: ShapeId) {
+    const c = this.routeCtx();
+    if (!c) return;
+    const bends = shapeBends(this.game.world, c.tee, c.cup, shape);
+    if (!bends) { this.game.notify('bad', 'No room for that shape here. Move the tee or green, or try the other way.'); return; }
+    if (sameBends(bends, c.bends)) return;
+    const s = this.snap();
+    const fail = this.applyBends(bends);
+    if (fail) { this.game.notify('bad', fail); return; }
+    this.mark(s);
+    this.selBend = -1;
+    this.keepInView(this.routePoints());
+    this.onChange();
+  }
+  /** Which ready-made shape the hole has now, if any. */
+  get shape(): ShapeId | null {
+    const c = this.routeCtx();
+    if (!c) return null;
+    return (['straight', 'left', 'right', 's'] as ShapeId[]).find((k) => { const b = shapeBends(this.game.world, c.tee, c.cup, k); return !!b && sameBends(b, c.bends); }) ?? null;
+  }
+  /** Fairway half-width of the hole in hand. */
+  get width(): number {
+    const c = this.routeCtx();
+    return c?.hole ? fairwayHalf(this.pending?.hole?.after ?? c.hole) : this.newFw;
+  }
+  setWidth(fw: number) {
+    const c = this.routeCtx();
+    if (fw === this.width) return;
+    const s = this.snap();
+    if (c?.hole) { const why = this.reshape({ fw }); if (why) { this.game.notify('bad', why); return; } }
+    else { this.newFw = fw; this.replanNew(); }
+    this.mark(s);
+    this.onChange();
+  }
+  /** The par of the hole in hand: the one picked, or the one its length suggests. */
+  get par(): number | null {
+    const c = this.routeCtx();
+    if (c?.hole) return (this.pending?.hole?.after ?? c.hole).par;
+    return this.pending?.newHole?.par ?? (this.parAuto ? null : this.newPar);
+  }
+  private verdictFor: { plan: EditPlan; v: { id: number; before: number | null; after: number; tip: string; problem: string | null }[] } | null = null;
+  /** What the unbuilt work does to the holes it touches: each one's rating before and after. Held back while a finger is dragging. */
+  verdict(): { id: number; before: number | null; after: number; tip: string; problem: string | null }[] {
+    const plan = this.proposal;
+    if (!plan) { this.verdictFor = null; return []; }
+    if (this.verdictFor?.plan === plan || this.interacting) return this.verdictFor?.v ?? [];
+    const g = this.game, w = worldWith(g.world, plan);
+    const ids = plan.newHole ? [plan.newHole.id] : plan.hole ? [plan.hole.id] : touchedHoles(g.world, plan).slice(0, 2);
+    const v = ids.flatMap((id) => {
+      const h = w.holes.find((x) => x.id === id), old = g.world.holes.find((x) => x.id === id);
+      if (!h) return [];
+      const q = holeQuality(w, h, g.qualityCtx);
+      return [{ id, before: old ? g.holeReport(old).overall : null, after: q.overall, tip: q.suggestion, problem: validateHole(w, h).problems[0] ?? null }];
+    });
+    this.verdictFor = { plan, v };
+    return v;
   }
   /** True while a route is being shaped (the Dogleg tool, or a new hole with its tee and green placed). */
   get shaping() {
@@ -723,13 +901,15 @@ export class Editor {
     return this.routeCtx()?.bends ?? [];
   }
   setNewPar(par: number) {
-    this.newPar = par;
-    this.replanNew();
+    const s = this.snap();
+    if (this.tool === 'bend') { const why = this.reshape({ par }); if (why) { this.game.notify('bad', why); return; } }
+    else { this.newPar = par; this.parAuto = false; this.replanNew(); }
+    if (this.pending || this.tool === 'bend') this.mark(s);
     this.onChange();
   }
   /** Choose which hole the hole tools work on; unbuilt placements belonged to the old one. */
   selectHole(id: number) {
-    if (this.game.selectedHole !== id) { this.abortDrag(); this.clearPending(); this.selBend = -1; }
+    if (this.game.selectedHole !== id) { this.abortDrag(); if (this.pending) { this.clearPending(); this.steps = []; this.undone = []; } this.selBend = -1; }
     this.game.selectedHole = id;
     this.onChange();
   }
@@ -758,6 +938,10 @@ export class Editor {
       }
       this.rev++;
     }
+    this.before = null;
+    this.overlay.ring = null;
+    this.overlay.loupe = null;
+    if (this.mode === 'draw') { this.overlay.buildLine = null; this.mode = 'none'; }
     this.strokeUndo.clear();
     this.limited = false;
     this.syncStagedOverlay();
@@ -787,8 +971,10 @@ export class Editor {
     if (this.pointers.size >= 2) {
       // A second finger means pinch or two-finger pan. Never an edit: roll back anything the first finger started.
       this.stopHold();
+      if (this.mode === 'paint' && performance.now() - this.strokeAt > KEEP_STROKE_MS) { this.endStroke(); this.mode = 'none'; }
       this.cancelStroke();
       this.clearHover();
+      if (this.mode !== 'pinch') this.twoTap = { t: performance.now(), moved: false };
       this.mode = 'pinch';
       const [a, b] = [...this.pointers.values()];
       this.pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
@@ -820,21 +1006,14 @@ export class Editor {
     }
     if (this.tool === 'inspect' || this.placingClub) this.mode = 'inspect';
     else if (this.touch && (this.isPaint || this.isPlacement || this.tool === 'land' || this.tool === 'decor')) {
-      // Touch: one finger drags the map. Only a clean tap, or a press-and-hold for painting, edits.
+      // Touch: with a tool in hand one finger works and two fingers move the map.
       this.mode = 'hold';
       this.hover = this.tileAt(p);
       if (this.isPaint) {
-        this.overlay.hoverTiles = brushTiles(this.game.world, this.hover.x, this.hover.y, this.brush);
-        this.overlay.changed = new Set();
-        this.overlay.blocked = new Set();
-        this.onChange();
-        this.overlay.hold = { x: p.x, y: p.y, t0: performance.now() };
         this.holdTimer = window.setTimeout(() => {
           this.holdTimer = null;
-          if (this.mode !== 'hold' || this.pointers.size !== 1) return;
-          this.startStroke(this.start);
-          if (this.game.preferences.haptics) navigator.vibrate?.(12);
-        }, HOLD_MS);
+          if (this.mode === 'hold' && this.pointers.size === 1) this.startStroke(this.start);
+        }, PAINT_WAIT_MS);
       }
     } else if (this.isPaint) this.startStroke(p);
     else {
@@ -844,19 +1023,28 @@ export class Editor {
     }
   }
 
+  private before: Snap | null = null;
+  private strokeAt = 0;
   private startStroke(p: Pt) {
-    this.overlay.hold = null;
     if (this.pending) this.clearPending();
+    this.before = this.snap();
+    this.strokeAt = performance.now();
     this.mode = 'paint';
     this.strokeUndo.clear();
     this.limited = false;
     this.skipCost = 0;
     this.lastTile = null;
     this.hover = this.tileAt(p);
+    this.showBrush(p);
     this.paintTo(this.hover);
   }
+  /** The brush as a ring under the finger, and on touch a magnified view of what the finger hides. */
+  private showBrush(p: Pt) {
+    const t = this.r.toWorld(p.x, p.y);
+    this.overlay.ring = { x: t.x, y: t.y, r: BRUSH_RADII[this.brush] + 0.35 };
+    this.overlay.loupe = this.touch ? { ...p } : null;
+  }
   private stopHold() {
-    this.overlay.hold = null;
     if (this.holdTimer !== null) window.clearTimeout(this.holdTimer);
     this.holdTimer = null;
   }
@@ -874,6 +1062,9 @@ export class Editor {
       const d = Math.hypot(a.x - b.x, a.y - b.y);
       const cx = (a.x + b.x) / 2;
       const cy = (a.y + b.y) / 2;
+      if (Math.hypot(cx - this.pinch.cx, cy - this.pinch.cy) > 5 || Math.abs(d - this.pinch.dist) > 8) this.twoTap.moved = true;
+      if (!this.twoTap.moved && performance.now() - this.twoTap.t < 200) return;
+      this.twoTap.moved = true;
       this.r.cancelCamera();
       this.r.cam.x -= (cx - this.pinch.cx) / this.r.cam.zoom;
       this.r.cam.y -= (cy - this.pinch.cy) / this.r.cam.zoom;
@@ -882,17 +1073,11 @@ export class Editor {
       this.pinch = { dist: d, cx, cy };
       return;
     }
-    if (this.mode === 'handle' && this.drag && !this.drag.engaged && Math.hypot(p.x - this.start.x, p.y - this.start.y) > SLOP) {
-      // the finger travelled before the hold finished: it wanted to pan the map, not pick the handle up
-      this.stopHold();
-      this.drag = null;
-      this.mode = 'pan';
-    }
     if (this.mode === 'handle') {
       const d = this.drag;
       if (!d || !d.engaged) return;
       d.ptr = p;
-      if (!d.moved && Math.hypot(p.x - this.start.x, p.y - this.start.y) > 3) { d.moved = true; d.moveAt = performance.now(); }
+      if (!d.moved && Math.hypot(p.x - this.start.x, p.y - this.start.y) > (d.touch ? 6 : 3)) { d.moved = true; d.moveAt = performance.now(); }
       this.retarget(); // the handle follows at once; checking the ground waits for the next frame
       return;
     }
@@ -901,13 +1086,17 @@ export class Editor {
     const over = this.overCanvas(e);
     const far = Math.hypot(p.x - this.start.x, p.y - this.start.y) > SLOP;
     if (this.mode === 'hold' && far) {
-      // The finger travelled before the hold finished: this is a pan, not an edit.
       this.stopHold();
-      this.mode = 'pan';
-      this.overlay.hoverTiles = [];
-      this.preview = null;
-      this.onChange();
+      if (this.isPaint) this.startStroke(this.start);
+      else if (this.tool === 'build' && !this.pending && !this.moveEnd) { if (!this.startDraw()) this.mode = 'pan'; }
+      else {
+        this.mode = 'pan';
+        this.overlay.hoverTiles = [];
+        this.preview = null;
+        this.onChange();
+      }
     }
+    if (this.mode === 'draw') { this.drawTo(p); return; }
     if (this.mode === 'hold') return;
     if (this.mode === 'pan' || (this.mode === 'inspect' && Math.hypot(p.x - this.start.x, p.y - this.start.y) > 6)) {
       if (this.mode === 'inspect') this.mode = 'pan';
@@ -931,7 +1120,8 @@ export class Editor {
       if (over) {
         const t = this.tileAt(p);
         this.hover = t;
-        this.paintTo(t);
+        this.showBrush(p);
+        if (!this.lastTile || t.x !== this.lastTile.x || t.y !== this.lastTile.y) this.paintTo(t);
       }
       return;
     }
@@ -942,12 +1132,50 @@ export class Editor {
     } else if (this.mode === 'none') this.clearHover();
   }
 
+  /** New hole: a drag starts at the tee and carries the green. False when the tee cannot stand where the finger landed. */
+  private startDraw(): boolean {
+    if (this.batch.size) return false;
+    if (!this.buildTee) {
+      const why = inBounds(this.game.world, this.startTile.x, this.startTile.y) ? endpointProblem(this.game.world, this.startTile, 'tee') : 'That is off the property.';
+      if (why) { this.game.notify('bad', why); return false; }
+      this.mark();
+      this.buildTee = { ...this.startTile };
+      this.overlay.buildTee = this.buildTee;
+      this.r.pulse(this.startTile.x + 0.5, this.startTile.y + 0.5);
+    }
+    this.mode = 'draw';
+    return true;
+  }
+  /** The green follows the finger; from the first spot that makes a hole on, it is an ordinary drag of the green's pin. */
+  private drawTo(p: Pt) {
+    const t = this.tileAt({ x: p.x, y: p.y - (this.touch ? BEND_LIFT : 0) });
+    this.overlay.exclude = exclusionZones(this.game.world, 'green');
+    this.overlay.buildLine = { from: this.buildTee!, to: t };
+    if (inBounds(this.game.world, t.x, t.y) && !endpointProblem(this.game.world, t, 'green')) {
+      const snap = this.snap();
+      this.buildCup = t;
+      if (!this.tryReplan()) {
+        this.overlay.exclude = null;
+        this.mode = 'handle';
+        this.beginDrag(p, { kind: 'cup', i: 0, tile: t }, this.touch);
+        const d = this.drag!;
+        d.snap = snap; d.grabOff = { x: 0, y: 0 }; d.moved = true; d.moveAt = -1e4; d.dirty = true;
+        return;
+      }
+      this.buildCup = null;
+    }
+    this.onChange();
+  }
+
   private up(e: PointerEvent) {
     const p = this.local(e);
     this.pointers.delete(e.pointerId);
     this.lastPan = null;
     if (this.mode === 'pinch') {
-      if (this.pointers.size === 0) this.mode = 'none';
+      if (this.pointers.size === 0) {
+        this.mode = 'none';
+        if (!this.twoTap.moved && performance.now() - this.twoTap.t < 300 && (this.steps.length || this.proposal)) this.undo();
+      }
       return;
     }
     if (this.mode === 'handle') {
@@ -955,7 +1183,20 @@ export class Editor {
       if (this.drag) { this.drag.ptr = p; this.retarget(); this.evalDrag(); }
       this.finishDrag();
       this.mode = 'none';
+      this.onChange();
       return;
+    }
+    if (this.mode === 'draw') { // let go before there was room for a hole: the tee stays, the green is still to come
+      this.overlay.buildLine = null;
+      this.mode = 'none';
+      this.onChange();
+      return;
+    }
+    if (this.mode === 'pan' && !this.moved && this.tool === 'pan' && e.button !== 1 && e.button !== 2 && this.overCanvas(e)) {
+      // the hand tool: tap any hole to shape it
+      const t = this.tileAt(p), w = this.game.world;
+      const id = inBounds(w, t.x, t.y) ? w.zone[idx(w, t.x, t.y)] : 0;
+      if (id && !this.proposal) { this.selectHole(id); this.setTool('bend'); this.keepInView(this.routePoints()); }
     }
     if (this.mode === 'pan' && this.moved && e.pointerType !== 'mouse' && performance.now() - this.panT < 90 && Math.hypot(this.panVx, this.panVy) > 0.25) this.startGlide();
     const over = this.overCanvas(e);
@@ -1170,13 +1411,18 @@ export class Editor {
   private endStroke() {
     if (!this.batch.size && this.limited) this.game.notify('bad', `Not enough cash for that. A tile costs about ${fmtMoney(this.skipCost)} here and you have ${fmtMoney(this.game.cash)}.`);
     else if (this.limited) this.game.notify('bad', 'You ran out of cash partway through. Only the affordable tiles are staged.');
+    const last = this.lastTile;
+    if (this.before && this.strokeUndo.size) this.mark(this.before);
+    this.before = null;
+    this.overlay.ring = null;
+    this.overlay.loupe = null;
     this.strokeUndo.clear();
     this.limited = false;
     this.skipCost = 0;
     this.lastTile = null;
     this.preview = null;
     this.onChange();
-    if (this.batch.size) this.keepAreaInView();
+    if (this.batch.size && last) this.keepStrokeInView(last);
   }
 
   /** Describe a pending or hovered hole plan on the map: footprint, changed tiles and the pins it would move. */
@@ -1272,6 +1518,7 @@ export class Editor {
         // the tee is checked the moment it is tapped, so a clash is never discovered only after placing the green
         const why = endpointProblem(this.game.world, t, 'tee');
         if (why) { this.game.notify('bad', why); return; }
+        this.mark();
         this.buildTee = t;
         this.overlay.buildTee = t;
         this.r.pulse(t.x + 0.5, t.y + 0.5);
@@ -1287,6 +1534,7 @@ export class Editor {
         this.game.notify('bad', plan);
         return;
       }
+      this.mark();
       this.buildCup = t;
       this.overlay.exclude = null;
       this.r.pulse(t.x + 0.5, t.y + 0.5);
@@ -1310,6 +1558,7 @@ export class Editor {
       this.game.notify('bad', plan);
       return;
     }
+    this.mark();
     this.pending = plan;
     this.rev++;
     this.showPlan(plan, this.tool === 'tee' ? boxTiles(this.game.world, t) : brushTiles(this.game.world, t.x, t.y, 2));

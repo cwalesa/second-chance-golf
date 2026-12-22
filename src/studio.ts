@@ -2,7 +2,8 @@ import { Game } from './game';
 import { Editor } from './input';
 import { Renderer } from './render';
 import { UI } from './ui';
-import { CLUBS, ClubId } from './owner';
+import { CLUBS, ClubId, FIRST_CLUBS, SHAPES, ShapeId } from './owner';
+import { golfMenu, roundCard, windArrow } from './extras';
 import { escapeHtml } from './panels';
 import { fmtMoney } from './game';
 import { CLUB_H, CLUB_W, holeYards, parcelCols } from './terrain';
@@ -40,7 +41,7 @@ export class Studio {
     top.insertBefore(Object.assign(document.createElement('div'), { className: 'tbreak' }), this.holebar);
     document.getElementById('app')!.append(this.controls, this.hud, this.mini);
     const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
-    this.controls.innerHTML = `<button data-camera="design" title="Pause time while you plan. Edits still cost money.">Design mode</button><button data-camera="fit" title="See your property">Overview</button><button data-camera="map" id="mapBtn" aria-label="Show course map" title="Course map">${arrow('<path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2z"/><path d="M9 4v14M15 6v14"/>')}</button><button data-camera="club" aria-label="Go to clubhouse" title="Go to clubhouse">${arrow('<path d="M4 20V10l8-6 8 6v10z"/><path d="M10 20v-6h4v6"/>')}</button><button data-camera="ball" aria-label="Find your ball" title="Find your ball">${arrow('<circle cx="12" cy="12" r="5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>')}</button><button data-camera="home" aria-label="Find the active hole" title="Find the active hole">◎</button><button data-camera="in" aria-label="Zoom in">+</button><button data-camera="out" aria-label="Zoom out">−</button>`;
+    this.controls.innerHTML = `<button data-camera="design" title="Pause time while you plan. Edits still cost money.">Design mode</button><button data-camera="fit" title="See your property">Overview</button><button data-camera="golf" id="golfBtn" aria-label="Play golf on your course" title="Play golf on your course">${arrow('<path d="M8 21V3l10 4-10 4"/><circle cx="16.500" cy="19" r="2"/><path d="M4 21h8"/>')}</button><button data-camera="map" id="mapBtn" aria-label="Show course map" title="Course map">${arrow('<path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2z"/><path d="M9 4v14M15 6v14"/>')}</button><button data-camera="club" aria-label="Go to clubhouse" title="Go to clubhouse">${arrow('<path d="M4 20V10l8-6 8 6v10z"/><path d="M10 20v-6h4v6"/>')}</button><button data-camera="ball" aria-label="Find your ball" title="Find your ball">${arrow('<circle cx="12" cy="12" r="5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>')}</button><button data-camera="home" aria-label="Find the active hole" title="Find the active hole">◎</button><button data-camera="in" aria-label="Zoom in">+</button><button data-camera="out" aria-label="Zoom out">−</button>`;
     this.editbtns.innerHTML = `<button data-camera="undo" id="undoBtn" aria-label="Undo">${arrow('<path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 010 8"/>')}<span>Undo</span></button><button data-camera="redo" id="redoBtn" aria-label="Redo">${arrow('<path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 000 8"/>')}</button>`;
     this.editbtns.onclick = e => {
       const action = (e.target as HTMLElement).closest<HTMLElement>('[data-camera]')?.dataset.camera;
@@ -64,6 +65,7 @@ export class Studio {
       if (action === 'design') { this.g.toggleDesignMode(); this.editor.setTool('inspect'); }
       else if (action === 'fit') { this.g.followGolfer = 0; this.r.fit(this.g.world); }
       else if (action === 'club') { this.g.followGolfer = 0; this.toClubhouse(); }
+      else if (action === 'golf') golfMenu(this.ui, this.g);
       else if (action === 'map') { document.body.classList.toggle('minimap-open'); this.drawMini(); }
       else if (action === 'home') { this.g.followGolfer = 0; this.editor.focusHole(); }
       else if (action === 'ball') this.toBall();
@@ -82,10 +84,15 @@ export class Studio {
     this.mini.style.touchAction = 'none';
     this.hud.onclick = e => {
       const b = (e.target as HTMLElement).closest<HTMLElement>('button'); if (!b || (b as HTMLButtonElement).disabled) return;
-      if (b.dataset.club) { this.g.owner.club = b.dataset.club as ClubId; this.g.owner.swing.cancel(); }
+      const own = this.g.owner;
+      if (b.dataset.club) { const was = own.club; own.pick(this.g, b.dataset.club as ClubId); if ((was === 'putter') !== (own.club === 'putter') && !own.guided) this.frameShot(); }
+      if (b.dataset.shape && !own.flight) { own.shape = b.dataset.shape as ShapeId; own.swing.cancel(); }
+      if (b.dataset.turn) own.nudge(this.g, Number(b.dataset.turn));
+      if (b.dataset.push) own.nudge(this.g, 0, Number(b.dataset.push));
+      if (b.dataset.owner === 'again') { const id = own.rival?.id, n = own.summary?.scores.length ?? 1, first = own.summary?.scores[0]?.hole; own.stop(this.g); if (first) this.g.selectedHole = first; own.start(this.g, n > 1, false, id); this.editor.focusHole(); }
       if (b.dataset.owner === 'hit') { const o = this.g.owner; if (!o.aim) return; if (o.swing.active) o.hit(this.g, o.swing.strike()); else o.swing.start(); }
       if (b.dataset.owner === 'retry') { this.g.owner.restartHole(this.g); this.editor.focusHole(); this.onRetry(); }
-      if (b.dataset.owner === 'aim') { const h = this.g.hole(this.g.owner.holeId); this.g.owner.aim = { x: h.cup.x + .5, y: h.cup.y + .5 }; this.g.owner.swing.cancel(); }
+      if (b.dataset.owner === 'aim') { const h = this.g.hole(this.g.owner.holeId); this.g.owner.aim = { x: h.cup.x + .5, y: h.cup.y + .5 }; this.g.owner.swing.cancel(); if (!this.g.owner.guided) this.frameShot(); }
       if (b.dataset.owner === 'next') { this.g.owner.next(this.g); this.editor.focusHole(); }
       // A practice round never changes whether time is held: a paused course stays paused afterwards.
       if (b.dataset.owner === 'stop') { this.g.owner.stop(this.g); this.ui.refresh(true); }
@@ -110,7 +117,7 @@ export class Studio {
     const ins = this.r.insets;
     const a = projectGround(o.ball.x * 32, o.ball.y * 32), b = projectGround(target.x * 32, target.y * 32);
     const freeW = Math.max(120, this.r.cw - ins.l - ins.r - 60), freeH = Math.max(120, this.r.ch - ins.t - ins.b - 70);
-    const zoom = Math.max(0.3, Math.min(1.1, freeW / (Math.abs(a.x - b.x) + 60), freeH / (Math.abs(a.y - b.y) + 70)));
+    const zoom = Math.max(0.3, Math.min(o.club === 'putter' && !o.guided ? 2.1 : 1.1, freeW / (Math.abs(a.x - b.x) + 60), freeH / (Math.abs(a.y - b.y) + 70)));
     this.r.focus((o.ball.x + target.x) / 2, (o.ball.y + target.y) / 2, zoom, this.g.world);
   }
   /** Bring the ball (in a round of your own) to the middle of the free map area. */
@@ -125,8 +132,8 @@ export class Studio {
     o.update(g, dt);
     // the camera follows the ball in flight, and makes sure it can be seen where it stopped
     if (o.active && o.flight) {
-      const f = o.flight, bx = f.from.x + (f.shot.air.x - f.from.x) * f.t, by = f.from.y + (f.shot.air.y - f.from.y) * f.t;
-      this.r.follow(bx, by, dt, g.world);
+      const at = o.ballAt();
+      if (!o.flight.putt) this.r.follow(at.x, at.y, dt, g.world);
       this.flightWas = true;
     } else if (o.active && this.flightWas) {
       // the ball has stopped: frame it with the next shot's direction
@@ -145,13 +152,15 @@ export class Studio {
     this.controls.querySelector<HTMLElement>('[data-camera="club"]')!.hidden = !g.world.clubhouse;
     this.controls.querySelector<HTMLElement>('[data-camera="home"]')!.hidden = !g.world.holes.some((h) => h.id === g.selectedHole);
     this.controls.querySelector<HTMLElement>('[data-camera="ball"]')!.hidden = !o.active;
+    this.controls.querySelector<HTMLElement>('#golfBtn')!.hidden = o.active || !g.openHoles.length || !g.tutorial.done;
     this.syncEditing();
     this.hud.hidden = !o.active;
+    this.hud.classList.toggle('round', o.active && !o.guided);
     if (o.active) {
       const hole = g.hole(o.holeId), diff = o.scores.reduce((s, x) => s + x.strokes - x.par, 0);
       const tap = coarse() ? 'Tap' : 'Click';
       const struggling = !o.completed && !o.flight && (o.strokes >= hole.par + 2 || (o.landing?.penalty ?? 0) > 0);
-      const html = `<div class="owner-top"><div><span class="eyebrow">${o.guided ? 'Your first round' : 'Practice round'}</span><h3>Hole ${hole.id} · ${escapeHtml(hole.name)}</h3></div>${o.guided ? '' : '<button class="btn" data-owner="stop">Finish</button>'}</div><div class="owner-stats"><span>Par <b>${hole.par}</b></span><span>Strokes <b>${o.strokes}</b></span><span>Total <b>${diff > 0 ? '+' : ''}${diff || 'E'}</b></span><span>Target <b>${o.aim ? `${Math.round(Math.min(o.distance, o.reach(g)) * 10)} yd` : '—'}</b></span></div><div class="owner-clubs">${(Object.keys(CLUBS) as ClubId[]).map(id => `<button class="${id === o.club ? 'on' : ''}" data-club="${id}">${CLUBS[id].name}<small>${Math.round((id === o.club ? o.reach(g) : CLUBS[id].reach) * 2) * 5} yd</small></button>`).join('')}</div><div class="swing-panel ${o.swing.active ? 'is-swinging' : ''}"><div class="swing-label"><span>${o.swing.active ? 'TIME YOUR STRIKE' : 'SWING TIMING'}</span><b id="swingQuality">${o.lastStrike || 'Aim · swing · strike'}</b></div><div class="swing-rail"><i class="swing-center"></i><i id="swingNeedle"></i></div>${o.guided ? '' : `<small>${o.swing.active ? `${tap} Strike when the marker crosses the centre line.` : `Start the swing, then ${tap.toLowerCase()} Strike as the marker crosses the centre.`}</small>`}</div>${o.guided ? '' : `<p>${!o.aim && !o.completed && !o.flight ? `${tap} the course to aim. The shot flies toward that spot, up to the club's range.` : o.message}</p>`}<div class="btnrow">${o.guided ? '' : '<button class="btn" data-owner="aim">Aim at pin</button>'}${struggling ? '<button class="btn" data-owner="retry">Retry hole</button>' : ''}${o.completed ? (o.guided ? '' : `<button class="btn primary" data-owner="next">${o.route.length ? 'Next hole →' : 'Save scorecard'}</button>`) : `<button class="btn primary" data-owner="hit" ${o.flight || !o.aim ? 'disabled' : ''}>${!o.aim ? 'Aim first' : o.swing.active ? 'Strike →' : 'Start swing →'}</button>`}</div>${o.scores.length ? `<div class="owner-scorecard">${o.scores.map(x => `<span>${x.hole}<b>${x.strokes}</b><small>par ${x.par}</small></span>`).join('')}</div>` : ''}`;
+      const html = !o.guided ? this.roundHtml(tap) : `<div class="owner-top"><div><span class="eyebrow">${o.guided ? 'Your first round' : 'Practice round'}</span><h3>Hole ${hole.id} · ${escapeHtml(hole.name)}</h3></div>${o.guided ? '' : '<button class="btn" data-owner="stop">Finish</button>'}</div><div class="owner-stats"><span>Par <b>${hole.par}</b></span><span>Strokes <b>${o.strokes}</b></span><span>Total <b>${diff > 0 ? '+' : ''}${diff || 'E'}</b></span><span>Target <b>${o.aim ? `${Math.round(Math.min(o.distance, o.reach(g)) * 10)} yd` : '—'}</b></span></div><div class="owner-clubs">${FIRST_CLUBS.map(id => `<button class="${id === o.club ? 'on' : ''}" data-club="${id}">${CLUBS[id].name}<small>${Math.round((id === o.club ? o.reach(g) : CLUBS[id].reach) * 2) * 5} yd</small></button>`).join('')}</div><div class="swing-panel ${o.swing.active ? 'is-swinging' : ''}"><div class="swing-label"><span>${o.swing.active ? 'TIME YOUR STRIKE' : 'SWING TIMING'}</span><b id="swingQuality">${o.lastStrike || 'Aim · swing · strike'}</b></div><div class="swing-rail"><i class="swing-center"></i><i id="swingNeedle"></i></div>${o.guided ? '' : `<small>${o.swing.active ? `${tap} Strike when the marker crosses the centre line.` : `Start the swing, then ${tap.toLowerCase()} Strike as the marker crosses the centre.`}</small>`}</div>${o.guided ? '' : `<p>${!o.aim && !o.completed && !o.flight ? `${tap} the course to aim. The shot flies toward that spot, up to the club's range.` : o.message}</p>`}<div class="btnrow">${o.guided ? '' : '<button class="btn" data-owner="aim">Aim at pin</button>'}${struggling ? '<button class="btn" data-owner="retry">Retry hole</button>' : ''}${o.completed ? (o.guided ? '' : `<button class="btn primary" data-owner="next">${o.route.length ? 'Next hole →' : 'Save scorecard'}</button>`) : `<button class="btn primary" data-owner="hit" ${o.flight || !o.aim ? 'disabled' : ''}>${!o.aim ? 'Aim first' : o.swing.active ? 'Strike →' : 'Start swing →'}</button>`}</div>${o.scores.length ? `<div class="owner-scorecard">${o.scores.map(x => `<span>${x.hole}<b>${x.strokes}</b><small>par ${x.par}</small></span>`).join('')}</div>` : ''}`;
       if (html !== this.cache) { this.hud.innerHTML = html; this.cache = html; }
       const needle = this.hud.querySelector<HTMLElement>('#swingNeedle');
       if (needle) needle.style.left = `${o.swing.active ? (o.swing.offset + 1) * 50 : 50}%`;
@@ -167,7 +176,7 @@ export class Studio {
       const cur = this.r.insets;
       if (Math.abs(cur.l - want.l) + Math.abs(cur.r - want.r) + Math.abs(cur.t - want.t) + Math.abs(cur.b - want.b) > 1) this.r.insets = want;
     }
-    const layoutKey = `${o.active}:${o.holeId}:${this.r.cw}:${this.r.ch}:${this.hud.offsetHeight}:${Math.round(coachBottom())}`;
+    const layoutKey = `${o.active}:${o.guided ? '' : o.completed}:${o.holeId}:${this.r.cw}:${this.r.ch}:${this.hud.offsetHeight}:${Math.round(coachBottom())}`;
     if (layoutKey !== this.layoutKey) {
       const wasPlaying = this.layoutKey.startsWith('true'); this.layoutKey = layoutKey;
       if (o.active) this.frameShot();
@@ -175,6 +184,33 @@ export class Studio {
     }
     this.miniTime += dt;
     if (this.miniTime > .5 || dt === 0) { this.miniTime = 0; this.drawMini(); }
+  }
+  /** The panel for a round of the player's own: hole and wind, clubs, shot shape, aim and swing. Kept low, so the hole stays in view. */
+  private roundHtml(tap: string): string {
+    const g = this.g, o = g.owner, hole = g.hole(o.holeId);
+    if (o.summary) return roundCard(o.summary);
+    const diff = o.scores.reduce((s, x) => s + x.strokes - x.par, 0), par = diff > 0 ? `+${diff}` : diff || 'E';
+    const up = o.matchScore(), putt = o.club === 'putter', left = Math.hypot(hole.cup.x + 0.5 - o.ball.x, hole.cup.y + 0.5 - o.ball.y);
+    const match = o.rival ? `<span class="gh-match ${up > 0 ? 'up' : up < 0 ? 'down' : ''}">${up === 0 ? 'All square' : up > 0 ? `${up} up` : `${-up} down`}</span>` : `<span class="gh-par">${par}</span>`;
+    const head = `<div class="gh-top"><b class="gh-no">${hole.id}</b><div class="gh-name"><b>${escapeHtml(hole.name)}</b><small>Par ${hole.par}, ${o.completed ? `${o.strokes} strokes` : `shot ${o.strokes + (o.flight ? 0 : 1)}`}</small></div>${match}${windArrow(o.wind)}<button class="gh-x" data-owner="stop" aria-label="Finish the round">${o.scores.length ? 'Finish' : 'Leave'}</button></div>`;
+    if (o.completed) {
+      const s = o.scores[o.scores.length - 1];
+      const d = s.strokes - s.par, name = s.strokes === 1 ? 'Hole in one!' : d <= -3 ? 'Albatross!' : d === -2 ? 'Eagle!' : d === -1 ? 'Birdie!' : d === 0 ? 'Par' : d === 1 ? 'Bogey' : d === 2 ? 'Double bogey' : `${s.strokes} strokes`;
+      const vs = s.vs !== undefined && o.rival ? `<p>${escapeHtml(o.rival.name.split(' ')[0])} made ${s.vs}. ${s.strokes < s.vs ? 'Your hole.' : s.strokes > s.vs ? 'Their hole.' : 'Halved.'}</p>` : `<p>${s.strokes} on a par ${s.par}.</p>`;
+      return `${head}<div class="gh-done ${d < 0 ? 'good' : ''}"><div><h3>${name}</h3>${vs}</div><button class="btn primary" data-owner="next">Next hole</button></div>`;
+    }
+    const busy = !!o.flight, dis = busy ? 'disabled' : '';
+    const clubs = (Object.keys(CLUBS) as ClubId[]).map((id) => `<button class="${id === o.club ? 'on' : ''}" data-club="${id}" ${dis}>${CLUBS[id].name}<small>${id === 'putter' ? '120 ft' : `${Math.round(o.reach(g, id) * 2) * 5} yd`}</small></button>`).join('');
+    const shapes = putt ? '' : `<div class="gh-shapes" role="group" aria-label="Shot shape">${(Object.keys(SHAPES) as ShapeId[]).map((id) => `<button class="${id === o.shape ? 'on' : ''}" data-shape="${id}" title="${SHAPES[id].tip}" ${dis}>${SHAPES[id].name}</button>`).join('')}</div>`;
+    const note = busy ? o.message : putt ? `${Math.max(1, Math.round(left * 30))} ft. The arrows on the green point downhill.` : o.shape === 'straight' ? (o.shots ? o.message : `${Math.round(left * 10)} yd to the pin. ${tap} the course to aim.`) : SHAPES[o.shape].tip;
+    const step = putt ? 1 : 1.5;
+    return `${head}<div class="owner-clubs">${clubs}</div>${shapes}
+      <p class="gh-note">${note}</p>
+      <div class="gh-swing ${o.swing.active ? 'is-swinging' : ''}">
+        <div class="gh-aim"><button data-turn="${-step}" aria-label="Aim left" ${dis}>◀</button><button data-push="${putt ? -1 : -1}" aria-label="Shorter" ${dis}>−</button><button data-push="1" aria-label="Longer" ${dis}>+</button><button data-turn="${step}" aria-label="Aim right" ${dis}>▶</button><button class="gh-pin" data-owner="aim" ${dis}>Pin</button></div>
+        <div class="gh-meter"><div class="swing-rail" style="--win:${Math.round(o.window * 12)}%"><i class="swing-center"></i><i id="swingNeedle"></i></div><b id="swingQuality">${o.lastStrike || (o.swing.active ? '' : 'Start, then strike on the line')}</b></div>
+        <button class="btn primary gh-hit" data-owner="hit" ${busy || !o.aim ? 'disabled' : ''}>${o.swing.active ? 'Strike' : putt ? 'Putt' : 'Swing'}</button>
+      </div>`;
   }
   /** Undo/redo availability and the hole bar, rebuilt only when what they show changes. */
   private syncEditing() {

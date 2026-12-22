@@ -1,12 +1,12 @@
 // Runs the browser suites against the dev server:  npm run e2e            (everything)
 //                                                    npm run e2e -- panel   (only suites whose name matches)
 const lib = require('./lib.cjs');
-const SUITES = ['tutorial', 'building', 'panel', 'first-round', 'moments', 'terrain', 'moving', 'club'];
+const SUITES = ['tutorial', 'building', 'design', 'panel', 'first-round', 'moments', 'terrain', 'moving', 'club'];
 
 (async () => {
   const want = process.argv.slice(2);
   const run = SUITES.filter((s) => !want.length || want.some((w) => s.includes(w)));
-  const server = await lib.startServer();
+  const server = await lib.startServer(Number(process.env.E2E_PORT || 5199));
   const browser = await lib.launch();
   let failed = 0, passed = 0;
   const failures = [];

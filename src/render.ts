@@ -14,9 +14,12 @@ import { clubDims, Pt, T, World, center, hash2, holePath, inBounds, parcelCols, 
 import { landOf, clubLot, landmarksOf } from './wilderness';
 import { ITEMS, ItemKind } from './items';
 import type { Painter } from './art/buildings';
-import { ToolId } from './editing';
+import type { EditPlan, TileEdit, ToolId } from './editing';
 import { Palette, REGIONS, RGB } from './progression';
 import { chunky, INK_RGB } from './art/ink';
+import { SHAPES, curveAt } from './owner';
+import { profile } from './profile';
+import { WINTER_SNOW, lightAt, seasonPalette, snowCap } from './art/season';
 
 interface Decor { x: number; y: number; kind: 'shrub' | 'rock' | 'flowers' | 'reeds'; v: number; i: number }
 type Tex = { w: number; h: number; d: Uint8ClampedArray };
@@ -31,6 +34,8 @@ interface Rect { x: number; y: number; w: number; h: number }
 /** Top-left tile the clubhouse art in art/buildings.ts was drawn for; everything is shifted from here to the real spot. */
 const CLUB_ART_ORIGIN = { x: 3, y: 41 };
 
+/** The line around mown turf: a deep green rather than black, so edges read as cut grass. */
+const EDGE: RGB = [26, 72, 40];
 export const TS = 32; // tile size in the cached terrain canvas
 
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -53,10 +58,10 @@ export interface BendUi {
   legs: number[];
   total: number;
   selected: number;
-  /** 'bends': an existing hole, only its bends move. 'all': a new hole, its tee and green move too. */
-  movable: 'bends' | 'all';
-  drag: { kind: 'tee' | 'cup' | 'bend'; i: number; engaged: boolean; tip: Pt; tile: Pt; problem: string | null; attempt: Pt | null; touch: boolean; since: number } | null;
-  settle: { kind: 'tee' | 'cup' | 'bend'; i: number; from: Pt; to: Pt; t0: number; dur: number } | null;
+  /** Where a bend can be pulled out of the route: the middle of each leg long enough for one. */
+  mids: { i: number; at: Pt }[];
+  drag: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; engaged: boolean; tip: Pt; tile: Pt; problem: string | null; attempt: Pt | null; touch: boolean; since: number } | null;
+  settle: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; from: Pt; to: Pt; t0: number; dur: number } | null;
 }
 
 export interface Overlay {
@@ -80,8 +85,12 @@ export interface Overlay {
   club: { x: number; y: number; problem: string | null; flip?: boolean } | null;
   /** Where the tutorial suggests putting a tee and a green. */
   hint: { tee?: Pt; cup?: Pt; club?: Pt; /** tutorial marks: a ring of radius r tiles around a spot, with a short label */ marks?: { at: Pt; r: number; text: string }[] } | null;
-  /** A finger resting on the map, waiting to become a paint stroke: screen position and when it landed (ms). */
-  hold: { x: number; y: number; t0: number; ms?: number } | null;
+  /** Everything waiting for Build. The ground is drawn as if it were already built. */
+  plan: EditPlan | null;
+  /** The brush in use, as a ring on the ground: centre and radius in tiles. */
+  ring: { x: number; y: number; r: number } | null;
+  /** Where a finger is covering the map: a magnified view of it is shown beside the finger. */
+  loupe: Pt | null;
   /** A building about to be placed or sold: its top-left tile and whether it can stand there. */
   bGhost: { x: number; y: number; k: string; ok: boolean; sell: boolean; move?: number } | null;
   /** While placing a hole: the areas around other holes' tees and greens where a new tee or green cannot go. */
@@ -135,7 +144,7 @@ export class Renderer {
 
   resize() {
     const r = this.canvas.getBoundingClientRect();
-    const want = Math.min(3, window.devicePixelRatio || 1);
+    const want = Math.min(this.quality === 'light' ? 1.25 : this.quality === 'balanced' ? 2 : 3, window.devicePixelRatio || 1);
     // keep the backing store under ~4.2M pixels (iPhone Pro Max at 3x is about 3.9M)
     this.dpr = Math.max(1, Math.min(want, Math.sqrt(4.2e6 / Math.max(1, r.width * r.height))));
     this.cw = Math.max(200, r.width);
@@ -348,14 +357,29 @@ export class Renderer {
   frameBudget = 10;
   private prevTerrain: Uint8Array | null = null;
   private composeAt = 0;
+  /** The season being drawn (0 spring to 3 winter) and the one the painted ground was made for. */
+  season = 0;
+  private groundSeason = -1;
   private needCompose = false;
 
   private syncTerrain(w: World) {
     const now = performance.now();
+    if (this.builtFor === w && this.regionKey === w.region && this.groundSeason !== this.season) {
+      // the season turned: the same ground in new colours. Shapes are kept; only colours and the painted pages are redone.
+      this.groundSeason = this.season;
+      Object.assign(COL, chunkyPalette(seasonPalette(REGIONS[w.region].palette, w.region, this.season)));
+      this.pages.clear(); this.patterns.clear(); this.queue.length = 0; this.dirtyChunks.clear(); this.batch.length = 0;
+      this.built.fill(0);
+      this.groundGen++;
+      this.ovFor = null;
+      this.colorRect = null;
+      this.buildColorMaps(w);
+    }
     if (this.builtFor !== w || this.regionKey !== w.region) {
+      this.groundSeason = this.season;
       this.builtFor = w;
       this.regionKey = w.region;
-      Object.assign(COL, chunkyPalette(REGIONS[w.region].palette));
+      Object.assign(COL, chunkyPalette(seasonPalette(REGIONS[w.region].palette, w.region, this.season)));
       this.fields.clear();
       this.patterns.clear();
       this.pages.clear();
@@ -993,7 +1017,7 @@ export class Renderer {
 
   // Zoomed far out, individual surfaces are too small to read: one flat-colour tile map stands in for the
   // detailed ground, and trees and props are skipped. It is one pixel per tile, rebuilt when the world changes.
-  private static readonly OVERVIEW_ZOOM = 0.3;
+  static readonly OVERVIEW_ZOOM = 0.3;
   private ovCv = document.createElement('canvas');
   private ovBig = document.createElement('canvas');
   private static readonly OV_SCALE = 6;
@@ -1476,7 +1500,7 @@ export class Renderer {
     shadeStamp(grass, inside, [{ rgb: COL.fairGood }, { cmap: 'grass' }, turf('fairway', 0.5), tex('stripe-fw', () => makeStripeTexture(64, 0.13, 'x'))]);
     // a fine pale cut line just inside the edge of the mown area
     flatStamp(grass, band(0, 0.045), [216, 242, 156], 0.2);
-    flatStamp(grass, band(-0.1, 0), INK_RGB, 0.85);
+    flatStamp(grass, band(-0.05, 0), EDGE, 0.5);
 
     // ---- green: fringe collar with its own cut line, crisp perimeter, finest turf
     const green = dist('green');
@@ -1484,7 +1508,7 @@ export class Renderer {
       const collar = mix(COL.fairGood, COL.greenGood, 0.45);
       shadeStamp(green, band(-0.24, 0), [{ rgb: collar }, turf('green')]);
       shadeStamp(green, inside, [{ rgb: COL.greenGood }, { cmap: 'green' }, turf('green', 0.5), tex('stripe-green', () => makeStripeTexture(32, 0.08, 'y'))]);
-      flatStamp(green, band(-0.085, 0.0), INK_RGB, 0.85);
+      flatStamp(green, band(-0.045, 0.0), EDGE, 0.42);
     }
 
     // ---- tee box: geometric, tight, with a lit rim
@@ -1495,7 +1519,7 @@ export class Renderer {
       // then the grain and mowing stripes on top, so a failed texture can never leave a blank white box
       shadeStamp(tee, inside, [{ rgb: COL.teeGood }, turf('tee', 0.9), tex('stripe-tee', () => makeStripeTexture(16, 0.05, 'y'))]);
       flatStamp(tee, band(0, 0.04), [228, 248, 176], 0.3);
-      flatStamp(tee, band(-0.08, 0), INK_RGB, 0.85);
+      flatStamp(tee, band(-0.045, 0), EDGE, 0.5);
     }
 
     // ---- worn turf: crisp patches that grow from where condition is lowest
@@ -1508,14 +1532,14 @@ export class Renderer {
       shadeStamp(bunker, inside, [{ rgb: COL.sand }, tex('sand-' + css(COL.sand), () => makeSandTexture(128, COL.sand))]);
       flatStamp(bunker, innerShade(10, 4, 0.32, 1.15), [150, 108, 60], 0.62);
       flatStamp(bunker, innerShade(-6, -2, 0.18, 1), [255, 251, 234], 0.45);
-      flatStamp(bunker, band(-0.09, 0.0), INK_RGB, 0.85);
+      flatStamp(bunker, band(-0.05, 0.0), [92, 70, 38], 0.6);
     }
 
     // ---- water: wet bank, a thin pale shoreline, depth from the colour map, bank shadow on the sun side
     const water = dist('water');
     if (water) {
       flatStamp(water, falloff(0.18), [58, 74, 38], 0.22);
-      flatStamp(water, band(-0.1, 0.0), INK_RGB, 0.85);
+      flatStamp(water, band(-0.055, 0.0), [38, 62, 50], 0.6);
       shadeStamp(water, inside, [{ rgb: COL.water }, { cmap: 'water' }, tex('water', () => makeWaterTexture())]);
       flatStamp(water, (d, k) => aa(d[k], 0) * clamp01(1 - d[k] / 0.34), [150, 210, 196], 0.24);
       // a thin lighter line just inside the water's edge: the shore catching the light
@@ -1528,7 +1552,7 @@ export class Renderer {
     if (path) {
       flatStamp(path, falloff(0.06), [24, 40, 22], 0.2);
       shadeStamp(path, inside, [{ rgb: COL.path }, tex('paving', () => makePavingTexture(COL.path))]);
-      flatStamp(path, band(-0.07, 0.0), INK_RGB, 0.85);
+      flatStamp(path, band(-0.045, 0.0), [70, 64, 48], 0.6);
       flatStamp(path, band(0, 0.05), mix(COL.path, [70, 62, 50], 0.3), 0.7);
     }
 
@@ -1537,7 +1561,7 @@ export class Renderer {
     if (bridge) {
       flatStamp(bridge, falloff(0.1), [10, 30, 44], 0.45);
       shadeStamp(bridge, inside, [{ rgb: [150, 112, 72] }, tex('deck', () => makeDeckTexture())]);
-      flatStamp(bridge, band(-0.08, 0.12), INK_RGB, 0.95);
+      flatStamp(bridge, band(-0.05, 0.08), INK_RGB, 0.9);
       flatStamp(bridge, band(0.12, 0.17), [236, 208, 160], 0.35);
     }
 
@@ -1694,7 +1718,62 @@ export class Renderer {
   }
 
   // ---------- frame ----------
+  private shown: { w: World; plan: EditPlan; at: number; tiles: Map<number, TileEdit>; edge: Pt[][] } | null = null;
+  /** Whether the selected hole could open, judged on the real ground before the preview is laid over it. */
+  private selValid: ReturnType<Game['validate']> | null = null;
+  /** Take up the newest plan. Relaying ground costs real time, so while a finger is dragging it is refreshed a few times a second. */
+  private syncPreview(w: World, plan: EditPlan | null) {
+    const was = this.shown && this.shown.w === w ? this.shown : null;
+    const now = performance.now();
+    if (plan === (was?.plan ?? null) || (plan && was && now - was.at < 70)) return;
+    const tiles = new Map<number, TileEdit>();
+    if (plan) for (const e of plan.tiles) tiles.set(e.i, e);
+    const view = (m: Map<number, TileEdit> | undefined, i: number) => m?.get(i)?.after ?? { t: w.terrain[i], tr: w.tree[i], c: w.cond[i] };
+    for (const i of new Set([...(was?.tiles.keys() ?? []), ...tiles.keys()])) {
+      const a = view(was?.tiles, i), b = view(tiles, i);
+      if (a.t !== b.t || a.tr !== b.tr || Math.abs(a.c - b.c) > 0.01) w.dirty.add(i);
+    }
+    if (!plan) { this.shown = null; this.ovVersion = -1; return; }
+    // walk round the changed ground (kept on the right hand), corner to corner
+    const next = new Map<number, number[]>();
+    const W = w.w + 1, add = (ax: number, ay: number, bx: number, by: number) => { const k = ay * W + ax; const l = next.get(k); if (l) l.push(by * W + bx); else next.set(k, [by * W + bx]); };
+    for (const i of tiles.keys()) {
+      const x = i % w.w, y = (i - x) / w.w;
+      if (!tiles.has(i - w.w)) add(x, y, x + 1, y);
+      if (!tiles.has(i + 1)) add(x + 1, y, x + 1, y + 1);
+      if (!tiles.has(i + w.w)) add(x + 1, y + 1, x, y + 1);
+      if (!tiles.has(i - 1)) add(x, y + 1, x, y);
+    }
+    const edge: Pt[][] = [];
+    for (const [start, outs] of next) while (outs.length) {
+      const loop: Pt[] = [];
+      let at = start;
+      do { loop.push({ x: at % W, y: Math.floor(at / W) }); const l = next.get(at)!; at = l.pop()!; } while (at !== start && next.get(at)?.length);
+      // halfway points of the steps, so a staircase reads as the slanted edge it will become
+      edge.push(loop.map((p, k) => { const q = loop[(k + 1) % loop.length]; return { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }; }));
+    }
+    this.shown = { w, plan, at: now, tiles, edge };
+  }
+  /** Draw a frame. Unbuilt work is laid into the world only while the frame is drawn, and always taken out again. */
   render(game: Game, ov: Overlay, time: number, alpha = 1) {
+    const w = game.world;
+    this.syncPreview(w, ov.plan);
+    const sel = w.holes.find((h) => h.id === game.selectedHole);
+    this.selValid = sel && !sel.open ? game.validate(sel.id) : null;
+    const s = this.shown;
+    if (!s) { this.renderFrame(game, ov, time, alpha); return; }
+    const real: [number, number, number, number][] = [];
+    for (const [i, e] of s.tiles) { real.push([i, w.terrain[i], w.tree[i], w.cond[i]]); w.terrain[i] = e.after.t; w.tree[i] = e.after.tr; w.cond[i] = e.after.c; }
+    const holes = w.holes;
+    const { newHole, hole } = s.plan;
+    if (newHole && !holes.some((h) => h.id === newHole.id)) w.holes = [...holes, newHole];
+    else if (hole) w.holes = holes.map((h) => (h.id === hole.id ? { ...h, tee: hole.after.tee, cup: hole.after.cup, bend: hole.after.bend, bends: hole.after.bends, par: hole.after.par } : h));
+    try { this.renderFrame(game, ov, time, alpha); } finally {
+      w.holes = holes;
+      for (const [i, t, tr, c] of real) { w.terrain[i] = t; w.tree[i] = tr; w.cond[i] = c; }
+    }
+  }
+  private renderFrame(game: Game, ov: Overlay, time: number, alpha: number) {
     const w = game.world;
     this.time = time;
     this.stepCamera(performance.now());
@@ -1705,6 +1784,7 @@ export class Renderer {
       g.rby = g.pby + (g.ball.y - g.pby) * alpha;
       g.rbz = g.pbz + (g.ballZ - g.pbz) * alpha;
     }
+    this.season = game.season.index;
     this.syncTerrain(w);
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -1775,6 +1855,23 @@ export class Renderer {
         ctx.drawImage(this.glint, p.x - gw / 2, p.y - gh / 2, gw, gh);
       }
     ctx.globalAlpha = 1;
+    // slow ripples that slide across open water and close up again
+    if (!far && this.ambient && ts >= 14 && !Renderer.reducedMotion) {
+      ctx.strokeStyle = this.season === 3 ? 'rgba(255,255,255,.4)' : 'rgba(226,247,250,.42)';
+      ctx.lineWidth = Math.max(0.8, ts * 0.035);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const i = y * w.w + x;
+        if (w.terrain[i] !== T.WATER || hash2(x, y, 330) > 0.3 || w.terrain[i + 1] !== T.WATER || w.terrain[i - 1] !== T.WATER) continue;
+        const t = (time * 0.16 + hash2(x, y, 331)) % 1, open = Math.sin(t * Math.PI);
+        const p = this.toScreen(x + 0.5 + (t - 0.5) * 0.9, y + 0.5 - (t - 0.5) * 0.9);
+        const L = ts * (0.15 + 0.4 * hash2(x, y, 332)) * open;
+        if (L < 1.5) continue;
+        ctx.moveTo(p.x - L, p.y); ctx.quadraticCurveTo(p.x - L / 2, p.y - ts * 0.09 * open, p.x, p.y); ctx.quadraticCurveTo(p.x + L / 2, p.y + ts * 0.09 * open, p.x + L, p.y);
+      }
+      ctx.stroke();
+    }
 
     // grid while editing
     if (ov.tool !== 'inspect' && ov.tool !== 'pan' && ts >= 14) {
@@ -1878,6 +1975,7 @@ export class Renderer {
       }
       items.push({ y: g.rx + g.ry, draw: () => this.drawGolfer(g, g.id === game.selectedGolfer, game.sim.now, this.puttingSpot(game, g), this.aimSide(game, g)) });
     }
+    for (const o of this.ownerFigures(game)) items.push(o);
     items.sort((a, b) => a.y - b.y);
     for (const it of items) it.draw();
 
@@ -1893,15 +1991,85 @@ export class Renderer {
     this.drawCostFx();
     this.drawAtmosphere(time, game.season.index, game.region, game.weather);
 
+    if (this.lighting) this.drawLight(game, x0, y0, x1, y1);
     this.drawStudio(game);
+    if (ov.loupe) this.drawLoupe(ov.loupe);
+  }
 
-    // time-of-day light
-    const frac = game.clock / CFG.day.seconds;
-    const warm = frac < 0.12 ? (0.12 - frac) / 0.12 : frac > 0.78 ? (frac - 0.78) / 0.22 : 0;
-    if (warm > 0) {
-      ctx.fillStyle = `rgba(255,150,60,${0.045 * warm})`;
+  /** Options from the player's graphics settings (see setGraphics). */
+  quality: 'high' | 'balanced' | 'light' = 'high';
+  lighting = true;
+  ambient = true;
+  /** Apply the graphics settings: how finely the picture is drawn, the light through the day, and moving weather and sky. */
+  setGraphics(quality: 'high' | 'balanced' | 'light', lighting: boolean, ambient: boolean) {
+    const redo = quality !== this.quality;
+    this.quality = quality; this.lighting = lighting; this.ambient = ambient;
+    if (redo) this.resize();
+  }
+  private glow: HTMLCanvasElement | null = null;
+  /** The light of the hour over the whole scene, then lamps and lit windows once it is getting dark. */
+  private drawLight(game: Game, x0: number, y0: number, x1: number, y1: number) {
+    const ctx = this.ctx, w = game.world;
+    const L = lightAt(CFG.day.startHour + (game.clock / CFG.day.seconds) * CFG.day.hours, game.season.index);
+    // a round of the player's own is always played in fair light
+    const ease = game.owner.active ? 0.45 : 1;
+    const m = (v: number) => Math.round(255 - (255 - v) * ease);
+    if (L.rgb[0] + L.rgb[1] + L.rgb[2] < 760) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = `rgb(${m(L.rgb[0])},${m(L.rgb[1])},${m(L.rgb[2])})`;
       ctx.fillRect(0, 0, this.cw, this.ch);
+      ctx.restore();
     }
+    if (L.gold > 0.02 && game.weather !== 'rain' && game.weather !== 'storm') {
+      // low sun from the upper left: a wide warm wash that fades across the course
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const g = ctx.createLinearGradient(0, 0, this.cw * 0.9, this.ch * 0.9);
+      g.addColorStop(0, `rgba(255,190,96,${0.3 * L.gold * ease})`);
+      g.addColorStop(0.55, `rgba(255,160,80,${0.1 * L.gold * ease})`);
+      g.addColorStop(1, 'rgba(255,150,80,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, this.cw, this.ch);
+      ctx.restore();
+    }
+    const dark = (L.dark - 0.15) / 0.85;
+    if (dark <= 0) return;
+    if (!this.glow) {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+      const c = cv.getContext('2d')!, g = c.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0, 'rgba(255,226,160,1)'); g.addColorStop(0.18, 'rgba(255,196,104,.62)'); g.addColorStop(0.5, 'rgba(255,160,70,.2)'); g.addColorStop(1, 'rgba(255,140,60,0)');
+      c.fillStyle = g; c.fillRect(0, 0, 128, 128);
+      this.glow = cv;
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const ts = this.ts;
+    const lamp = (wx: number, wy: number, up: number, r: number, a: number) => {
+      const p = this.toScreen(wx, wy), R = r * ts;
+      if (p.x < -R || p.y < -R * 2 || p.x > this.cw + R || p.y > this.ch + R * 2) return;
+      ctx.globalAlpha = Math.min(1, a * dark);
+      // the light on the ground, then the lamp itself
+      ctx.drawImage(this.glow!, p.x - R, p.y - R * 0.5, R * 2, R);
+      const k = R * 0.55;
+      ctx.drawImage(this.glow!, p.x - k, p.y - up * ts - k, k * 2, k * 2);
+    };
+    const c = w.clubhouse;
+    if (c) {
+      const spots: [number, number, number, number, number][] = [[2.2, 6.2, 1.5, 3.4, 0.85], [5, 6.2, 1.5, 3.4, 0.85], [7.6, 5.6, 1.4, 3, 0.8], [8.2, 2.6, 1.6, 3, 0.7], [3.6, 8.4, 0.4, 4.4, 0.5]];
+      for (const [dx, dy, up, r, a] of spots) lamp(c.x + (w.clubFlip ? dy : dx), c.y + (w.clubFlip ? dx : dy), up, r, a);
+    }
+    const LIT: Record<string, [number, number, number]> = { lamp: [2.1, 3.2, 0.95], halfway: [0.7, 3, 0.7], restaurant: [0.8, 4, 0.8], academy: [0.8, 3.4, 0.7], tourney: [0.9, 3.6, 0.7], barn: [0.8, 2.6, 0.5], shed: [0.7, 2.2, 0.45], restroom: [0.6, 2, 0.5], fountain: [0.4, 2.4, 0.5] };
+    for (const it of w.items ?? []) {
+      const l = LIT[it.k];
+      if (!l || it.x < x0 - 4 || it.x > x1 + 2 || it.y < y0 - 4 || it.y > y1 + 2) continue;
+      const d = ITEMS[it.k];
+      lamp(it.x + (d.w ?? 1) / 2 + ((d.w ?? 1) > 1 ? 0.6 : 0), it.y + (d.h ?? 1) / 2 + ((d.h ?? 1) > 1 ? 0.6 : 0), l[0], l[1], l[2]);
+    }
+    // small lights at each tee marker so the course can still be read at dusk
+    if (ts > 12) for (const h of w.holes) if (h.open) lamp(h.tee.x + 0.5, h.tee.y + 0.5, 0.2, 1.3, 0.4);
+    ctx.restore();
+    ctx.globalAlpha = 1;
   }
 
   private drawClubEnhancements(game: Game, time: number) {
@@ -1915,6 +2083,49 @@ export class Renderer {
     }
   }
 
+  /** The player standing over their ball in a round of their own, and the rival they are playing, as figures to sort in with everything else. */
+  private ownerFigures(game: Game): { y: number; draw: () => void }[] {
+    const o = game.owner;
+    if (!o.active || (o.completed && !o.flight && !o.trail.length)) return [];
+    const now = performance.now() / 1000, since = now - o.struckAt;
+    const base = o.flight ? o.flight.from : o.ball;
+    const figure = (id: number, x: number, y: number, phase: string, outfit: string, extra: object) => ({ id, name: '', type: 'skilled', x, y, rx: x, ry: y, px: x, py: y, dir: 1, walkT: 0, phase, phaseTime: 9, timer: 0, ball: base, ballVisible: true, flight: null, swingT: 0, outfit, stats: {}, ...extra }) as unknown as Golfer;
+    const out: { y: number; draw: () => void }[] = [];
+    const putt = o.flight ? o.flight.putt : o.club === 'putter';
+    const target = o.flight ? o.flight.shot.end : o.aim ?? { x: base.x + 1, y: base.y - 1 };
+    const side = (target.x - base.x) - (target.y - base.y) < -0.2 ? -1 : 1;
+    const x = base.x - 0.45, y = base.y + 0.15;
+    if (!o.completed || o.flight) {
+      const swinging = o.swing.active;
+      // the club is drawn back as the marker moves and waits at the top; after the strike it goes through
+      const phase = o.flight ? (since < 0.12 ? 'swing' : 'flight') : swinging ? 'swing' : 'address';
+      const g = figure(900001, x, y, phase, '#2c6b4f', { swingT: o.flight ? 0.28 + since : Math.min(0.27, 0.27 * Math.min(1, o.swing.elapsed / 0.35)), flight: o.flight ? { from: base, t: Math.max(0, since - 0.12), tAir: 9, tRoll: 9, putt } : null });
+      this.stance.set(g.id, { m: 1, side, t: now });
+      out.push({ y: x + y, draw: () => this.drawGolfer(g, false, now, putt, side) });
+    }
+    if (o.rival && o.rival.colors) {
+      const rx = base.x - 1.9 * side, ry = base.y + 1.5;
+      const r = figure(900100 + o.rival.id.length * 7 + o.rival.id.charCodeAt(0), rx, ry, 'queue', o.rival.colors[0], { ballVisible: false });
+      out.push({ y: rx + ry, draw: () => this.drawGolfer(r, false, now, false, side) });
+    }
+    return out;
+  }
+  /** Small chevrons on the green around the cup, pointing the way the ground falls: longer and brighter where it falls faster. */
+  private drawGreenRead(game: Game, slope: Pt) {
+    const o = game.owner, h = game.world.holes.find((x) => x.id === o.holeId), k = Math.hypot(slope.x, slope.y);
+    if (!h || k < 0.05) return;
+    const ctx = this.ctx, w = game.world, ts = this.ts, ux = slope.x / k, uy = slope.y / k;
+    const cx = (o.ball.x + h.cup.x + 0.5) / 2, cy = (o.ball.y + h.cup.y + 0.5) / 2, R = Math.max(2, Math.hypot(o.ball.x - cx, o.ball.y - cy) + 1);
+    const drift = Renderer.reducedMotion ? 0.5 : (this.time * 0.5 * k) % 1;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(1.4, ts * 0.045);
+    for (let gy = Math.floor(cy - R); gy <= cy + R; gy++) for (let gx = Math.floor(cx - R); gx <= cx + R; gx++) {
+      if (!inBounds(w, gx, gy) || w.terrain[gy * w.w + gx] !== T.GREEN) continue;
+      const mx = gx + 0.5 + ux * (drift - 0.5) * 0.7, my = gy + 0.5 + uy * (drift - 0.5) * 0.7, L = 0.12 + 0.12 * k;
+      const a = this.toScreen(mx - ux * L - uy * L * 0.7, my - uy * L + ux * L * 0.7), b = this.toScreen(mx, my), c = this.toScreen(mx - ux * L + uy * L * 0.7, my - uy * L - ux * L * 0.7);
+      ctx.strokeStyle = `rgba(20,66,42,${(0.22 + 0.34 * k) * Math.sin(Math.max(0.05, drift) * Math.PI)})`;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.stroke();
+    }
+  }
   private drawStudio(game: Game) {
     const ctx = this.ctx, ts = this.ts;
     ctx.save();
@@ -1969,29 +2180,86 @@ export class Renderer {
     }
     const owner = game.owner;
     if (owner.active) {
-      const f = owner.flight, ball = f ? { x: f.from.x + (f.shot.air.x - f.from.x) * f.t, y: f.from.y + (f.shot.air.y - f.from.y) * f.t } : owner.ball;
-      const p = this.toScreen(ball.x, ball.y);
+      const f = owner.flight, at = owner.ballAt();
+      const p = this.toScreen(at.x, at.y);
+      const putting = owner.club === 'putter';
+      if (!owner.guided && !f && !owner.completed && putting) this.drawGreenRead(game, owner.slope(game));
       if (owner.aim && !f && !owner.completed) {
-        const d = owner.distance, range = owner.reach(game), scale = Math.min(1, range / Math.max(.01, d));
-        const aim = this.toScreen(owner.ball.x + (owner.aim.x - owner.ball.x) * scale, owner.ball.y + (owner.aim.y - owner.ball.y) * scale);
-        ctx.strokeStyle = '#fff0b1'; ctx.lineWidth = 2; ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(aim.x, aim.y); ctx.stroke(); ctx.setLineDash([]);
-        ctx.strokeStyle = '#fff6d6'; ctx.beginPath(); ctx.ellipse(aim.x, aim.y, Math.max(5, ts * .8), Math.max(4, ts * .5), 0, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = '#102d22e6'; ctx.fillRect(aim.x - 39, aim.y - 33, 78, 22); ctx.fillStyle = '#fff2d1'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center'; ctx.fillText(Math.round(Math.min(d, range) * 10) + ' yards', aim.x, aim.y - 18);
+        const land = owner.landingPoint(game)!;
+        const aim = this.toScreen(land.x, land.y);
+        ctx.lineCap = 'round';
+        if (putting && !owner.guided) {
+          // the start of the line the putt will take; the end of it is for the player to read (a better touch shows more)
+          const path = owner.puttPath(game), show = Math.min(path.length, Math.round(path.length * (0.5 + profile().golfer.skills.touch * 0.07)));
+          for (const [w, col] of [[5, 'rgba(16,40,28,.45)'], [2.5, '#fff6d6']] as const) {
+            ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath();
+            for (let i = 0; i < show; i++) { const q = this.toScreen(path[i].x, path[i].y); if (i) ctx.lineTo(q.x, q.y); else ctx.moveTo(q.x, q.y); }
+            ctx.stroke();
+          }
+          ctx.strokeStyle = '#ffe08a'; ctx.lineWidth = 2; const r = Math.max(5, ts * 0.12);
+          ctx.beginPath(); ctx.moveTo(aim.x - r, aim.y - r * 0.6); ctx.lineTo(aim.x + r, aim.y + r * 0.6); ctx.moveTo(aim.x + r, aim.y - r * 0.6); ctx.lineTo(aim.x - r, aim.y + r * 0.6); ctx.stroke();
+        } else {
+          const drift = owner.guided || putting ? { x: 0, y: 0 } : owner.drift(Math.hypot(land.x - owner.ball.x, land.y - owner.ball.y));
+          const end = { x: land.x + drift.x, y: land.y + drift.y };
+          const D = Math.hypot(end.x - owner.ball.x, end.y - owner.ball.y), sh = SHAPES[owner.shape];
+          const bow = owner.guided || putting ? 0 : sh.bow * Math.min(1, D / 22);
+          // the flight as it would go, drawn in the air, with its shadow line along the ground
+          const apex = putting ? 0 : (0.6 + D * 0.17) * (owner.guided ? 0 : sh.apex);
+          const line = (lift: number) => { ctx.beginPath(); for (let i = 0; i <= 36; i++) { const t = i / 36, c = curveAt(owner.ball, end, t, bow), q = this.toScreen(c.x, c.y), y = q.y - Math.sin(Math.pow(t, 0.85) * Math.PI) * apex * ts * lift; if (i) ctx.lineTo(q.x, y); else ctx.moveTo(q.x, y); } ctx.stroke(); };
+          ctx.strokeStyle = apex ? 'rgba(16,40,28,.4)' : 'rgba(255,240,177,.95)'; ctx.lineWidth = 2; ctx.setLineDash([5, 6]); line(0); ctx.setLineDash([]);
+          if (apex) { ctx.strokeStyle = 'rgba(255,246,214,.95)'; ctx.lineWidth = 2.5; line(1); }
+          const e = this.toScreen(end.x, end.y), R = Math.max(9, ts * (0.7 + D * 0.035));
+          if (Math.hypot(e.x - aim.x, e.y - aim.y) > 5) {
+            // where it is aimed, and the breeze carrying it from there
+            ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 4]);
+            ctx.beginPath(); ctx.moveTo(aim.x, aim.y); ctx.lineTo(e.x, e.y); ctx.stroke(); ctx.setLineDash([]);
+            ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(aim.x, aim.y, 3, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.fillStyle = 'rgba(255,240,177,.22)'; ctx.strokeStyle = '#fff6d6'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.ellipse(e.x, e.y, R, R * 0.58, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          const label = `${Math.round(Math.hypot(land.x - owner.ball.x, land.y - owner.ball.y) * 10)} yards`;
+          ctx.font = '800 12px Figtree, system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          const lw = ctx.measureText(label).width + 16, ly = e.y + R * 0.58 + 15;
+          ctx.fillStyle = 'rgba(18,45,33,.9)'; ctx.beginPath(); ctx.roundRect(e.x - lw / 2, ly - 11, lw, 22, 11); ctx.fill();
+          ctx.fillStyle = '#fff2d1'; ctx.fillText(label, e.x, ly + 0.5); ctx.textBaseline = 'alphabetic';
+        }
       }
-      const z = f && !f.putt ? Math.sin(f.t * Math.PI) * ts * 3 : 0;
-      ctx.fillStyle = '#0005'; ctx.beginPath(); ctx.ellipse(p.x, p.y + 2, 5, 2.5, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = '#d4ae5c'; ctx.lineWidth = 2; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(p.x, p.y - z, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      if (!f) { ctx.strokeStyle = '#f8e1a1'; ctx.beginPath(); ctx.arc(p.x, p.y, 12 + Math.sin(this.time * 3) * 2, 0, Math.PI * 2); ctx.stroke(); }
+      // the tracer, then the ball: its shadow on the ground and the ball itself at its height
+      const tr = owner.trail;
+      if (tr.length > 1 && (f || (owner.landing && performance.now() - owner.landing.t < 1400))) {
+        const fade = f ? 1 : 1 - (performance.now() - owner.landing!.t) / 1400;
+        ctx.lineCap = 'round';
+        for (let i = 1; i < tr.length; i++) {
+          const a = this.toScreen(tr[i - 1].x, tr[i - 1].y), b = this.toScreen(tr[i].x, tr[i].y), k = i / tr.length;
+          ctx.strokeStyle = `rgba(255,248,222,${(0.15 + 0.75 * k) * fade})`; ctx.lineWidth = 1 + 2.6 * k;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y - tr[i - 1].z * ts); ctx.lineTo(b.x, b.y - tr[i].z * ts); ctx.stroke();
+        }
+      }
+      const br = Math.max(3.2, Math.min(6, ts * 0.11)), z = at.z * ts;
+      if (!(owner.completed && !f)) {
+        ctx.fillStyle = `rgba(6,24,14,${0.4 / (1 + at.z * 0.25)})`; ctx.beginPath(); ctx.ellipse(p.x + z * 0.06, p.y + 2, br * (1 + at.z * 0.05), br * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#29483a'; ctx.lineWidth = 1.2; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(p.x, p.y - z, br * (1 + at.z * 0.03), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+      // turf, sand, water or leaves thrown up where it came down
+      if (f && !f.putt && f.t >= f.air) {
+        const k = (f.t - f.air) / Math.max(0.12, 1 - f.air), q = this.toScreen(f.shot.air.x, f.shot.air.y);
+        if (k < 1) {
+          const tt = game.world.terrain[Math.floor(f.shot.air.y) * game.world.w + Math.floor(f.shot.air.x)];
+          ctx.fillStyle = f.shot.kind === 'water' || tt === T.WATER ? 'rgba(214,240,246,.9)' : tt === T.BUNKER ? 'rgba(240,222,170,.95)' : 'rgba(150,184,96,.9)';
+          for (let i = 0; i < 9; i++) { const a = (i / 9) * Math.PI * 2, r = ts * (0.15 + 0.5 * k); ctx.globalAlpha = 1 - k; ctx.beginPath(); ctx.arc(q.x + Math.cos(a) * r, q.y + Math.sin(a) * r * 0.5 - Math.sin(k * Math.PI) * ts * (0.3 + (i % 3) * 0.14), Math.max(1.5, ts * 0.06), 0, Math.PI * 2); ctx.fill(); }
+          ctx.globalAlpha = 1;
+        }
+      }
       // where the shot finished: a flag of words over the ball for a few seconds (and for good while the round waits on the player)
       const L = owner.landing;
-      if (L && !f && !owner.completed && (performance.now() - L.t < 6000 || game.owner.guided)) {
+      if (L && !f && !owner.completed && (performance.now() - L.t < 3500 || game.owner.guided)) {
         const where = L.lie === 'cup' ? 'In the hole' : L.penalty ? 'Penalty: dropped here' : L.lie === 'green' ? 'On the green' : L.lie === 'fairway' ? 'Fairway' : L.lie === 'bunker' ? 'In the sand' : L.lie === 'rough' ? 'Light rough' : L.lie;
-        const text = `${where} · ${L.left} yd to the pin`;
+        const text = `${where} · ${L.lie === 'green' && !owner.guided ? `${Math.max(1, Math.round(Math.hypot(game.hole(owner.holeId).cup.x + 0.5 - L.at.x, game.hole(owner.holeId).cup.y + 0.5 - L.at.y) * 30))} ft` : `${L.left} yd`} to the pin`;
         ctx.font = '800 12px system-ui, sans-serif';
-        const wd = ctx.measureText(text).width + 18;
-        ctx.fillStyle = 'rgba(16,45,34,.92)'; ctx.beginPath(); ctx.roundRect(p.x - wd / 2, p.y - 44, wd, 24, 12); ctx.fill();
+        const wd = ctx.measureText(text).width + 18, lx = Math.max(wd / 2 + 8, Math.min(this.cw - wd / 2 - 8, p.x));
+        ctx.fillStyle = 'rgba(16,45,34,.92)'; ctx.beginPath(); ctx.roundRect(lx - wd / 2, p.y - 44, wd, 24, 12); ctx.fill();
         ctx.strokeStyle = '#f8e1a1'; ctx.lineWidth = 1.5; ctx.stroke();
-        ctx.fillStyle = '#fff4d4'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, p.x, p.y - 31.5); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = '#fff4d4'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, lx, p.y - 31.5); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
         ctx.strokeStyle = 'rgba(248,225,161,.9)'; ctx.beginPath(); ctx.moveTo(p.x, p.y - 20); ctx.lineTo(p.x, p.y - 8); ctx.stroke();
       }
     }
@@ -2026,6 +2294,7 @@ export class Renderer {
     return { ctx: this.ctx, ts: this.ts, toScreen: (x: number, y: number) => this.toScreen(x, y) };
   }
   private drawDecor(d: Decor) {
+    if (d.kind === 'flowers' && this.season === 3 && this.builtFor && WINTER_SNOW[this.builtFor.region]) return; // no flowers in the snow
     const p = this.toScreen(d.x, d.y);
     const scale = this.ts / 52;
     const sp = d.kind === 'shrub' ? this.shrubs[d.v % this.shrubs.length] : d.kind === 'rock' ? this.rocks[d.v % this.rocks.length] : d.kind === 'flowers' ? this.flowers[d.v % this.flowers.length] : this.reeds[d.v % this.reeds.length];
@@ -2111,7 +2380,18 @@ export class Renderer {
     if (cond < 32 && hh < 0.34) return 4;
     const v = this.treeSpecies(game, x, y, i);
     // autumn turns whole stands of broadleaves, not single trees
-    if (game.season.index === 2 && (v === 0 || v === 8) && vnoise(x / 6, y / 6, 440) > 0.5) return 4;
+    const season = game.season.index;
+    if (v === 7 && season !== 0) return season === 1 ? 0 : season === 2 ? 11 : WINTER_SNOW[game.region] ? 3 : 0; // blossom is for spring
+    if (season === 2 && game.region !== 'desert') {
+      const n = vnoise(x / 6, y / 6, 440) + (hh - 0.5) * 0.22;
+      if (v === 0) return n > 0.62 ? 11 : n > 0.42 ? 10 : n > 0.34 ? 9 : 0;
+      if (v === 8) return n > 0.3 ? 12 : 8;
+      if (v === 1) return n > 0.66 ? 9 : n > 0.52 ? 11 : 1;
+    }
+    // where it snows, half the broadleaves stand bare
+    if (season === 3 && WINTER_SNOW[game.region] && (v === 0 || v === 8 || v === 9) && hh > 0.45) return 3;
+    // a little more blossom in spring
+    if (season === 0 && v === 0 && hh > 0.93 && game.region === 'parkland') return 7;
     return v;
   }
 
@@ -2150,6 +2430,24 @@ export class Renderer {
     for (const i of area.length > 3000 ? area.slice(0, 3000) : area) { const x = i % w.w, y = (i - x) / w.w; for (let dy = -1; dy <= 2; dy++) for (let dx = -1; dx <= 2; dx++) add(x + dx, y + dy); }
     return zone;
   }
+  /** The sprite for a tree this season: in snowy regions winter's trees carry snow, made the first time they are needed. */
+  private snowTrees: { key: string; big: HTMLCanvasElement[]; small: HTMLCanvasElement[] } | null = null;
+  private treeSprite(v: number, small: boolean): HTMLCanvasElement {
+    const amount = this.season === 3 && this.builtFor ? WINTER_SNOW[this.builtFor.region] : 0;
+    if (!amount) return small ? this.treesSmall[v] : this.trees[v];
+    const key = String(amount);
+    if (this.snowTrees?.key !== key) this.snowTrees = { key, big: [], small: [] };
+    const S = this.snowTrees;
+    if (!S.big[v]) {
+      const cv = document.createElement('canvas'); cv.width = TREE_W; cv.height = TREE_H;
+      cv.getContext('2d')!.drawImage(this.trees[v], 0, 0);
+      S.big[v] = snowCap(cv, 0.5 + amount * 0.5);
+      const sm = document.createElement('canvas'); sm.width = TREE_W / 2; sm.height = TREE_H / 2;
+      const sc = sm.getContext('2d')!; sc.imageSmoothingQuality = 'high'; sc.drawImage(cv, 0, 0, sm.width, sm.height);
+      S.small[v] = sm;
+    }
+    return small ? S.small[v] : S.big[v];
+  }
   private drawTree(x: number, y: number, v: number, hh: number) {
     const ctx = this.ctx;
     const ts = this.ts;
@@ -2162,7 +2460,7 @@ export class Renderer {
     // In a dense stand a neighbour's canopy to the lower right already covers this shadow: skip it when zoomed out
     if (ts >= 22 || !this.shaded(x, y)) ctx.drawImage(this.treeShadow, p.x - SHADOW_AX * k, p.y - SHADOW_AY * k, SHADOW_W * k, SHADOW_H * k);
     const small = size * this.dpr < 80;
-    const spr = small ? this.treesSmall[v] : this.trees[v];
+    const spr = this.treeSprite(v, small);
     const h = size * (TREE_H / TREE_W);
     const baseY = h * TREE_BASE;
     // Swaying costs a save/rotate/restore per tree, so it is only worth it when trees are big enough to see it
@@ -2386,7 +2684,7 @@ export class Renderer {
     const shoulderW = 0.115 * (1 - 0.4 * Math.abs(twist));
     const HR = 0.1; // head radius
     const headC = { x: shoulder.x + lean * 0.25 + twist * 0.012 + shake, y: shoulder.y - 0.135 + droop };
-    const shirt = look.top === 2 ? '#f4efe0' : gt.shirt;
+    const shirt = g.outfit ?? (look.top === 2 ? '#f4efe0' : gt.shirt);
     const skinShade = 'rgba(120,70,40,0.28)';
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -3014,15 +3312,29 @@ export class Renderer {
 
   private drawAtmosphere(time: number, season: number, region: string, weather = 'clear') {
     const ctx = this.ctx;
+    const snowy = season === 3 && WINTER_SNOW[region as keyof typeof WINTER_SNOW] > 0;
+    if (snowy && this.ambient && !Renderer.reducedMotion) {
+      // snow: a light flurry on most winter days, a real fall when the forecast calls for rain or a storm
+      const n = weather === 'storm' ? 190 : weather === 'rain' ? 120 : 34;
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath();
+      for (let k = 0; k < n; k++) {
+        const near = 0.5 + hash2(k, 5, 820), r0 = near * 1.9;
+        const x = ((hash2(k, 1, 820) * (this.cw + 60) + Math.sin(time * 0.7 + k * 1.7) * 18 - time * (weather === 'storm' ? 120 : 16) * near) % (this.cw + 60) + this.cw + 60) % (this.cw + 60) - 30;
+        const y = (hash2(k, 2, 820) * (this.ch + 20) + time * (weather === 'storm' ? 150 : 46) * near) % (this.ch + 20) - 10;
+        ctx.moveTo(x + r0, y); ctx.arc(x, y, r0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
     // the day's weather: grey light and slanting rain, a storm's heavier rain and the odd flash, or a heatwave's glare
     if (weather === 'rain' || weather === 'storm') {
       const storm = weather === 'storm';
       ctx.fillStyle = storm ? 'rgba(30,40,60,0.26)' : 'rgba(60,80,100,0.15)';
       ctx.fillRect(0, 0, this.cw, this.ch);
-      if (!Renderer.reducedMotion) {
+      if (!Renderer.reducedMotion && this.ambient && !snowy) {
         const n = storm ? 150 : 80, len = storm ? 20 : 14, fall = storm ? 950 : 700;
         ctx.strokeStyle = storm ? 'rgba(232,240,250,0.75)' : 'rgba(232,240,250,0.6)';
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
         for (let k = 0; k < n; k++) {
           const x = ((hash2(k, 1, 810) * (this.cw + 80) - time * fall * 0.28) % (this.cw + 80) + this.cw + 80) % (this.cw + 80) - 40;
@@ -3041,7 +3353,7 @@ export class Renderer {
     ctx.fillStyle = tint;
     ctx.fillRect(0, 0, this.cw, this.ch);
     // falling leaves in autumn; no snow in winter (just the cool tint)
-    if (season === 2) {
+    if (season === 2 && this.ambient && !Renderer.reducedMotion && region !== 'desert') {
       const n = 28;
       for (let k = 0; k < n; k++) {
         const sp = 24 + (k % 4) * 8;
@@ -3068,7 +3380,7 @@ export class Renderer {
       }
       this.cloudCv = cv;
     }
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (this.ambient && !Renderer.reducedMotion) {
       const S = Math.max(this.cw, this.ch) * 1.5;
       const ox = ((time * 9) % S), oy = ((time * 4) % S);
       ctx.globalAlpha = 0.9;
@@ -3077,7 +3389,7 @@ export class Renderer {
       ctx.globalAlpha = 1;
     }
     // now and then a small flock crosses the sky: five birds in a loose V, wings beating, with faint shadows on the ground below
-    if (!Renderer.reducedMotion) {
+    if (this.ambient && !Renderer.reducedMotion) {
       const every = 38, cross = 13, t = time % every;
       if (t < cross) {
         const flight = Math.floor(time / every);
@@ -3113,7 +3425,7 @@ export class Renderer {
   }
 
   /** Yardage chips along a route: one per leg when it turns, plus par and the total length at the green. */
-  private drawYardage(route: Pt[], par: number, ghost = false) {
+  private drawYardage(route: Pt[], par: number, ghost = false, raise = 4) {
     const ctx = this.ctx;
     const yd = (a: Pt, b: Pt) => Math.round(Math.hypot(b.x - a.x, b.y - a.y) * CFG.grid.yardsPerTile);
     const chip = (text: string, wx: number, wy: number, lift: number) => {
@@ -3137,12 +3449,12 @@ export class Renderer {
     const cup = route[route.length - 1];
     const dev = (p: Pt) => Math.abs((cup.x - tee.x) * (tee.y - p.y) - (tee.x - p.x) * (cup.y - tee.y)) / (Math.hypot(cup.x - tee.x, cup.y - tee.y) || 1);
     const turns = route.length > 2 && route.slice(1, -1).some((p) => dev(p) > 1.5);
-    if (turns) for (let k = 0; k + 1 < route.length; k++) chip(`${yd(route[k], route[k + 1])} y`, (route[k].x + route[k + 1].x) / 2, (route[k].y + route[k + 1].y) / 2, 4);
+    if (turns) for (let k = 0; k + 1 < route.length; k++) chip(`${yd(route[k], route[k + 1])} y`, (route[k].x + route[k + 1].x) / 2, (route[k].y + route[k + 1].y) / 2, raise);
     let total = 0;
     for (let k = 0; k + 1 < route.length; k++) total += Math.hypot(route[k + 1].x - route[k].x, route[k + 1].y - route[k].y);
     // a straight hole wears its total at the middle; one with turns wears it above the green so it never sits on a leg chip
     if (turns) chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, cup.x, cup.y, ghost ? Math.max(this.ts * 1.9, 34) + 34 : 36);
-    else chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, (tee.x + cup.x) / 2, (tee.y + cup.y) / 2, 4);
+    else chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, (tee.x + cup.x) / 2, (tee.y + cup.y) / 2, raise);
   }
 
   private drawOverlay(game: Game, ov: Overlay, time: number) {
@@ -3169,8 +3481,28 @@ export class Renderer {
       ctx.setLineDash([]);
       ctx.restore();
     }
-    for(const i of ov.hoverTiles)tile(i);
-    for(const i of ov.staged)tile(i,true);
+    const far = this.cam.zoom < Renderer.OVERVIEW_ZOOM;
+    if (this.shown) {
+      // the ground already shows the change; a fine outline marks what is not built yet
+      if (far) for (const i of this.shown.tiles.keys()) tile(i, true);
+      ctx.beginPath();
+      for (const loop of this.shown.edge) {
+        const p = loop.map((q) => this.toScreen(q.x, q.y)), n = p.length;
+        const mid = (k: number) => ({ x: (p[k % n].x + p[(k + 1) % n].x) / 2, y: (p[k % n].y + p[(k + 1) % n].y) / 2 });
+        const m0 = mid(n - 1);
+        ctx.moveTo(m0.x, m0.y);
+        for (let k = 0; k < n; k++) { const m = mid(k); ctx.quadraticCurveTo(p[k].x, p[k].y, m.x, m.y); }
+      }
+      ctx.strokeStyle = ov.tooExpensive ? 'rgba(236,90,64,.95)' : 'rgba(255,232,160,.9)';
+      ctx.lineWidth = 1.5; ctx.lineCap = 'round'; ctx.stroke(); ctx.lineCap = 'butt';
+      for (const i of ov.blocked) tile(i);
+    } else if (!ov.ring) for(const i of ov.hoverTiles)tile(i);
+    if (ov.ring) {
+      const p = this.toScreen(ov.ring.x, ov.ring.y), R = ov.ring.r * ts * Math.SQRT2;
+      ctx.beginPath(); ctx.ellipse(p.x, p.y, R * ISO_X, R * ISO_Y, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(18,40,28,.55)'; ctx.lineWidth = 4; ctx.stroke();
+      ctx.strokeStyle = ov.tooExpensive ? '#ff7a62' : '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    }
     if (ov.club) this.drawClubGhost(game, ov.club, time);
     if (ov.bGhost) {
       const gh = ov.bGhost, d = ITEMS[gh.k as ItemKind];
@@ -3184,17 +3516,6 @@ export class Renderer {
         ctx.stroke();
       }
       this.drawPlaced(gh.k, gh.x, gh.y, gh.ok ? 0.7 : 0.4);
-    }
-    if (ov.hold) {
-      // a ring that fills while the finger rests: when it closes, painting begins
-      const k = Math.min(1, (performance.now() - ov.hold.t0) / (ov.hold.ms ?? 320));
-      if (k > 0.12) {
-        ctx.lineWidth = 4;
-        ctx.strokeStyle = 'rgba(28,58,43,0.35)';
-        ctx.beginPath(); ctx.arc(ov.hold.x, ov.hold.y - 46, 17, 0, Math.PI * 2); ctx.stroke();
-        ctx.strokeStyle = k >= 1 ? '#c8952a' : '#f5edd8';
-        ctx.beginPath(); ctx.arc(ov.hold.x, ov.hold.y - 46, 17, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke();
-      }
     }
     if (ov.hint?.marks) {
       // tutorial highlights: a soft pulsing ring on the ground (the landing area, the green, the ball) with a label above it
@@ -3309,8 +3630,8 @@ export class Renderer {
       this.drawYardage(holePath(h), h.par);
       }
       if (!h.open) {
-        const v = game.validate(h.id);
-        if (v.breakAt) {
+        const v = this.selValid;
+        if (v?.breakAt && !this.shown) {
           const s = this.toScreen(v.breakAt.x + 0.5, v.breakAt.y + 0.5);
           const pulse = 1 + 0.15 * Math.sin(time * 5);
           ctx.strokeStyle = '#ff5a40';
@@ -3328,6 +3649,23 @@ export class Renderer {
     }
     if (ov.bendUi) this.drawBendUi(ov.bendUi);
     else this.drawGhost(ov, h);
+  }
+
+  /** The ground under a fingertip, magnified, above the finger (or beside it near the top edge). */
+  private drawLoupe(at: Pt) {
+    const R = 46, zoom = 1.35, ctx = this.ctx;
+    let x = at.x, y = at.y - 104;
+    if (y - R < this.insets.t + 4) { y = Math.max(this.insets.t + R + 4, at.y - 20); x = at.x + (at.x > this.cw / 2 ? -104 : 104); }
+    x = Math.max(R + 6, Math.min(this.cw - R - 6, x));
+    const src = R / zoom, d = this.dpr;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.fillStyle = '#4f8a3f'; ctx.fill(); ctx.clip();
+    ctx.drawImage(this.canvas, (at.x - src) * d, (at.y - src) * d, src * 2 * d, src * 2 * d, x - R, y - R, R * 2, R * 2);
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(18,40,28,.5)'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.strokeStyle = '#fffaf0'; ctx.lineWidth = 3; ctx.stroke();
   }
 
   /** A route pin on screen: where its round head and its tip are. Hit-testing uses this same shape, so what is drawn is what can be grabbed. */
@@ -3369,6 +3707,16 @@ export class Renderer {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.lineCap = 'butt';
+    // pull a plus sign to bend the hole there
+    if (!ui.drag?.engaged || ui.drag.kind === 'mid') for (const m of ui.mids) {
+      const s = this.toScreen(m.at.x, m.at.y);
+      const on = ui.drag?.kind === 'mid' && ui.drag.i === m.i;
+      ctx.beginPath(); ctx.arc(s.x, s.y, on ? 15 : 12, 0, Math.PI * 2);
+      ctx.fillStyle = on ? '#fff' : 'rgba(255,250,232,.94)'; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = '#3a2d0c'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(s.x - 5, s.y); ctx.lineTo(s.x + 5, s.y); ctx.moveTo(s.x, s.y - 5); ctx.lineTo(s.x, s.y + 5);
+      ctx.lineWidth = 2.4; ctx.stroke();
+    }
     // the tile the handle will land on; red, with the neighbours' legs, when the hole is not allowed there
     if (d && held) {
       const t = d.problem && d.attempt ? d.attempt : d.tile;
@@ -3391,15 +3739,14 @@ export class Renderer {
         ctx.setLineDash([]);
       }
     }
-    this.drawYardage(pins.map((p) => center(p.tile)), ui.par, true);
+    this.drawYardage(pins.map((p) => center(p.tile)), ui.par, true, ui.mids.length ? 28 : 4);
     // pins: the selected and the held one last, so nothing hides them
     const order = [...pins].sort((a, b) => Number(a === held || (ui.selected >= 0 && a.kind === 'bend' && a.i === ui.selected)) - Number(b === held || (ui.selected >= 0 && b.kind === 'bend' && b.i === ui.selected)));
     for (const p of order) {
       const isHeld = p === held;
       const selected = p.kind === 'bend' && p.i === ui.selected;
-      const fixed = ui.movable === 'bends' && p.kind !== 'bend';
       const g = this.pinGeom(p.w);
-      const r = fixed ? 9 : isHeld ? 17 : selected ? 15 : g.r;
+      const r = isHeld ? 17 : selected ? 15 : g.r;
       const head = isHeld ? { x: g.head.x, y: g.head.y - 3 } : g.head;
       const warn = isHeld && bad;
       if (isHeld || selected) {
@@ -3410,10 +3757,10 @@ export class Renderer {
       ctx.lineWidth = isHeld ? 2.5 : 2;
       ctx.beginPath(); ctx.moveTo(head.x, head.y + r); ctx.lineTo(g.base.x, g.base.y); ctx.stroke();
       if (selected || isHeld) { ctx.fillStyle = warn ? '#ff5a40' : '#fff6d6'; ctx.beginPath(); ctx.arc(head.x, head.y, r + 4, 0, Math.PI * 2); ctx.fill(); }
-      ctx.fillStyle = warn ? '#ff7a62' : fixed ? '#d8d0b0' : p.kind === 'bend' ? '#ffe27a' : '#ffd24a';
+      ctx.fillStyle = warn ? '#ff7a62' : p.kind === 'bend' ? '#ffe27a' : '#ffd24a';
       ctx.beginPath(); ctx.arc(head.x, head.y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.fillStyle = warn ? '#3a0a04' : '#2a2110';
-      ctx.font = `800 ${fixed ? 10 : 12}px system-ui, sans-serif`;
+      ctx.font = '800 12px system-ui, sans-serif';
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(p.label, head.x, head.y + 0.5);
       ctx.textAlign = 'left';

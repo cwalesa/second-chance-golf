@@ -1,12 +1,12 @@
-// The chunky tycoon look for the map: every sprite gets a thick ink outline, and colours are pushed a little brighter.
-export const INK = '#1c1a2e';
-export const INK_RGB: [number, number, number] = [28, 26, 46];
+// The chunky tycoon look for the map: every sprite gets a fine ink outline, and colours are pushed a little brighter.
+export const INK = '#1f2d27';
+export const INK_RGB: [number, number, number] = [31, 45, 39];
 
 /**
  * Add an ink outline around the solid part of a sprite, in place. Pixels that are mostly transparent (soft shadows,
  * glints) do not count as solid, so they never grow a halo. The sprite needs a few pixels of margin for the outline.
  */
-export function inkOutline(cv: HTMLCanvasElement, radius = 3): HTMLCanvasElement {
+export function inkOutline(cv: HTMLCanvasElement, radius = 1.9): HTMLCanvasElement {
   const w = cv.width, h = cv.height;
   const c = cv.getContext('2d');
   if (!c || !w || !h) return cv;
