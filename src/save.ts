@@ -17,6 +17,8 @@ import { loadCalendar } from './calendar';
 import { loadDecisions } from './decisions';
 import { computeIdentity } from './identity';
 import { snapshotFor } from './returns';
+import { isDifficulty } from './rules';
+import { challengeById } from './challenges';
 
 const KEY = 'second-chance-golf.save.v2';
 const VERSION = 2;
@@ -41,6 +43,9 @@ export function serialize(g: Game): string {
     decisions: g.decisions,
     prestige: g.prestige,
     setup: g.setup,
+    difficulty: g.difficulty,
+    sandbox: g.sandbox,
+    challenge: g.challenge,
     seen: snapshotFor(g),
     campaign: g.campaign,
     daily: g.daily,
@@ -231,6 +236,9 @@ export function deserialize(text: string): LoadedSave | null {
     g.decisions = loadDecisions(d.decisions);
     g.prestige = Number.isFinite(d.prestige) ? Math.max(0, Math.min(100, d.prestige)) : 0;
     g.setup = d.setup === 'forgiving' || d.setup === 'championship' ? d.setup : 'standard';
+    if (isDifficulty(d.difficulty)) g.difficulty = d.difficulty;
+    g.sandbox = d.sandbox === true;
+    g.challenge = d.challenge && typeof d.challenge.id === 'string' && challengeById(d.challenge.id) ? { id: d.challenge.id, over: !!d.challenge.over, medal: Number(d.challenge.medal) || 0, result: Number(d.challenge.result) || 0, best: !!d.challenge.best } : null;
     g.seen = d.seen && Number.isInteger(d.seen.day) ? d.seen : null;
     for (const h of world.holes) { if (h.log && !Array.isArray(h.log)) delete h.log; if (h.reno && !h.reno.before) delete h.reno; }
     g.fallen = Array.isArray(d.fallen) ? d.fallen.filter((f: { hole?: unknown; tiles?: unknown }) => Number.isInteger(f?.hole) && Array.isArray(f?.tiles) && (f.tiles as unknown[]).every((i) => Number.isInteger(i) && (i as number) >= 0 && (i as number) < n)) : [];
@@ -306,7 +314,7 @@ function markRegionDone(region: string) {
   try { const a = regionsDone(); if (!a.includes(region)) localStorage.setItem(REGIONS_KEY, JSON.stringify([...a, region])); } catch { /* No storage available. */ }
 }
 export function saveGame(g: Game): boolean {
-  if (regionComplete(g) && !g.practice) markRegionDone(g.region);
+  if (regionComplete(g) && !g.practice && !g.sandbox && !g.challenge) markRegionDone(g.region);
   try {
     const next = serialize(g);
     keepBackup();

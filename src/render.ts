@@ -17,6 +17,7 @@ import type { Painter } from './art/buildings';
 import { ToolId } from './editing';
 import { Palette, REGIONS, RGB } from './progression';
 import { chunky, INK_RGB } from './art/ink';
+import { WINTER_SNOW, lightAt, seasonPalette, snowCap } from './art/season';
 
 interface Decor { x: number; y: number; kind: 'shrub' | 'rock' | 'flowers' | 'reeds'; v: number; i: number }
 type Tex = { w: number; h: number; d: Uint8ClampedArray };
@@ -31,6 +32,8 @@ interface Rect { x: number; y: number; w: number; h: number }
 /** Top-left tile the clubhouse art in art/buildings.ts was drawn for; everything is shifted from here to the real spot. */
 const CLUB_ART_ORIGIN = { x: 3, y: 41 };
 
+/** The line around mown turf: a deep green rather than black, so edges read as cut grass. */
+const EDGE: RGB = [26, 72, 40];
 export const TS = 32; // tile size in the cached terrain canvas
 
 const mix = (a: RGB, b: RGB, t: number): RGB => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -135,7 +138,7 @@ export class Renderer {
 
   resize() {
     const r = this.canvas.getBoundingClientRect();
-    const want = Math.min(3, window.devicePixelRatio || 1);
+    const want = Math.min(this.quality === 'light' ? 1.25 : this.quality === 'balanced' ? 2 : 3, window.devicePixelRatio || 1);
     // keep the backing store under ~4.2M pixels (iPhone Pro Max at 3x is about 3.9M)
     this.dpr = Math.max(1, Math.min(want, Math.sqrt(4.2e6 / Math.max(1, r.width * r.height))));
     this.cw = Math.max(200, r.width);
@@ -348,14 +351,29 @@ export class Renderer {
   frameBudget = 10;
   private prevTerrain: Uint8Array | null = null;
   private composeAt = 0;
+  /** The season being drawn (0 spring to 3 winter) and the one the painted ground was made for. */
+  season = 0;
+  private groundSeason = -1;
   private needCompose = false;
 
   private syncTerrain(w: World) {
     const now = performance.now();
+    if (this.builtFor === w && this.regionKey === w.region && this.groundSeason !== this.season) {
+      // the season turned: the same ground in new colours. Shapes are kept; only colours and the painted pages are redone.
+      this.groundSeason = this.season;
+      Object.assign(COL, chunkyPalette(seasonPalette(REGIONS[w.region].palette, w.region, this.season)));
+      this.pages.clear(); this.patterns.clear(); this.queue.length = 0; this.dirtyChunks.clear(); this.batch.length = 0;
+      this.built.fill(0);
+      this.groundGen++;
+      this.ovFor = null;
+      this.colorRect = null;
+      this.buildColorMaps(w);
+    }
     if (this.builtFor !== w || this.regionKey !== w.region) {
+      this.groundSeason = this.season;
       this.builtFor = w;
       this.regionKey = w.region;
-      Object.assign(COL, chunkyPalette(REGIONS[w.region].palette));
+      Object.assign(COL, chunkyPalette(seasonPalette(REGIONS[w.region].palette, w.region, this.season)));
       this.fields.clear();
       this.patterns.clear();
       this.pages.clear();
@@ -1476,7 +1494,7 @@ export class Renderer {
     shadeStamp(grass, inside, [{ rgb: COL.fairGood }, { cmap: 'grass' }, turf('fairway', 0.5), tex('stripe-fw', () => makeStripeTexture(64, 0.13, 'x'))]);
     // a fine pale cut line just inside the edge of the mown area
     flatStamp(grass, band(0, 0.045), [216, 242, 156], 0.2);
-    flatStamp(grass, band(-0.1, 0), INK_RGB, 0.85);
+    flatStamp(grass, band(-0.05, 0), EDGE, 0.5);
 
     // ---- green: fringe collar with its own cut line, crisp perimeter, finest turf
     const green = dist('green');
@@ -1484,7 +1502,7 @@ export class Renderer {
       const collar = mix(COL.fairGood, COL.greenGood, 0.45);
       shadeStamp(green, band(-0.24, 0), [{ rgb: collar }, turf('green')]);
       shadeStamp(green, inside, [{ rgb: COL.greenGood }, { cmap: 'green' }, turf('green', 0.5), tex('stripe-green', () => makeStripeTexture(32, 0.08, 'y'))]);
-      flatStamp(green, band(-0.085, 0.0), INK_RGB, 0.85);
+      flatStamp(green, band(-0.045, 0.0), EDGE, 0.42);
     }
 
     // ---- tee box: geometric, tight, with a lit rim
@@ -1495,7 +1513,7 @@ export class Renderer {
       // then the grain and mowing stripes on top, so a failed texture can never leave a blank white box
       shadeStamp(tee, inside, [{ rgb: COL.teeGood }, turf('tee', 0.9), tex('stripe-tee', () => makeStripeTexture(16, 0.05, 'y'))]);
       flatStamp(tee, band(0, 0.04), [228, 248, 176], 0.3);
-      flatStamp(tee, band(-0.08, 0), INK_RGB, 0.85);
+      flatStamp(tee, band(-0.045, 0), EDGE, 0.5);
     }
 
     // ---- worn turf: crisp patches that grow from where condition is lowest
@@ -1508,14 +1526,14 @@ export class Renderer {
       shadeStamp(bunker, inside, [{ rgb: COL.sand }, tex('sand-' + css(COL.sand), () => makeSandTexture(128, COL.sand))]);
       flatStamp(bunker, innerShade(10, 4, 0.32, 1.15), [150, 108, 60], 0.62);
       flatStamp(bunker, innerShade(-6, -2, 0.18, 1), [255, 251, 234], 0.45);
-      flatStamp(bunker, band(-0.09, 0.0), INK_RGB, 0.85);
+      flatStamp(bunker, band(-0.05, 0.0), [92, 70, 38], 0.6);
     }
 
     // ---- water: wet bank, a thin pale shoreline, depth from the colour map, bank shadow on the sun side
     const water = dist('water');
     if (water) {
       flatStamp(water, falloff(0.18), [58, 74, 38], 0.22);
-      flatStamp(water, band(-0.1, 0.0), INK_RGB, 0.85);
+      flatStamp(water, band(-0.055, 0.0), [38, 62, 50], 0.6);
       shadeStamp(water, inside, [{ rgb: COL.water }, { cmap: 'water' }, tex('water', () => makeWaterTexture())]);
       flatStamp(water, (d, k) => aa(d[k], 0) * clamp01(1 - d[k] / 0.34), [150, 210, 196], 0.24);
       // a thin lighter line just inside the water's edge: the shore catching the light
@@ -1528,7 +1546,7 @@ export class Renderer {
     if (path) {
       flatStamp(path, falloff(0.06), [24, 40, 22], 0.2);
       shadeStamp(path, inside, [{ rgb: COL.path }, tex('paving', () => makePavingTexture(COL.path))]);
-      flatStamp(path, band(-0.07, 0.0), INK_RGB, 0.85);
+      flatStamp(path, band(-0.045, 0.0), [70, 64, 48], 0.6);
       flatStamp(path, band(0, 0.05), mix(COL.path, [70, 62, 50], 0.3), 0.7);
     }
 
@@ -1537,7 +1555,7 @@ export class Renderer {
     if (bridge) {
       flatStamp(bridge, falloff(0.1), [10, 30, 44], 0.45);
       shadeStamp(bridge, inside, [{ rgb: [150, 112, 72] }, tex('deck', () => makeDeckTexture())]);
-      flatStamp(bridge, band(-0.08, 0.12), INK_RGB, 0.95);
+      flatStamp(bridge, band(-0.05, 0.08), INK_RGB, 0.9);
       flatStamp(bridge, band(0.12, 0.17), [236, 208, 160], 0.35);
     }
 
@@ -1705,6 +1723,7 @@ export class Renderer {
       g.rby = g.pby + (g.ball.y - g.pby) * alpha;
       g.rbz = g.pbz + (g.ballZ - g.pbz) * alpha;
     }
+    this.season = game.season.index;
     this.syncTerrain(w);
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -1775,6 +1794,23 @@ export class Renderer {
         ctx.drawImage(this.glint, p.x - gw / 2, p.y - gh / 2, gw, gh);
       }
     ctx.globalAlpha = 1;
+    // slow ripples that slide across open water and close up again
+    if (!far && this.ambient && ts >= 14 && !Renderer.reducedMotion) {
+      ctx.strokeStyle = this.season === 3 ? 'rgba(255,255,255,.4)' : 'rgba(226,247,250,.42)';
+      ctx.lineWidth = Math.max(0.8, ts * 0.035);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const i = y * w.w + x;
+        if (w.terrain[i] !== T.WATER || hash2(x, y, 330) > 0.3 || w.terrain[i + 1] !== T.WATER || w.terrain[i - 1] !== T.WATER) continue;
+        const t = (time * 0.16 + hash2(x, y, 331)) % 1, open = Math.sin(t * Math.PI);
+        const p = this.toScreen(x + 0.5 + (t - 0.5) * 0.9, y + 0.5 - (t - 0.5) * 0.9);
+        const L = ts * (0.15 + 0.4 * hash2(x, y, 332)) * open;
+        if (L < 1.5) continue;
+        ctx.moveTo(p.x - L, p.y); ctx.quadraticCurveTo(p.x - L / 2, p.y - ts * 0.09 * open, p.x, p.y); ctx.quadraticCurveTo(p.x + L / 2, p.y + ts * 0.09 * open, p.x + L, p.y);
+      }
+      ctx.stroke();
+    }
 
     // grid while editing
     if (ov.tool !== 'inspect' && ov.tool !== 'pan' && ts >= 14) {
@@ -1893,15 +1929,84 @@ export class Renderer {
     this.drawCostFx();
     this.drawAtmosphere(time, game.season.index, game.region, game.weather);
 
+    if (this.lighting) this.drawLight(game, x0, y0, x1, y1);
     this.drawStudio(game);
+  }
 
-    // time-of-day light
-    const frac = game.clock / CFG.day.seconds;
-    const warm = frac < 0.12 ? (0.12 - frac) / 0.12 : frac > 0.78 ? (frac - 0.78) / 0.22 : 0;
-    if (warm > 0) {
-      ctx.fillStyle = `rgba(255,150,60,${0.045 * warm})`;
+  /** Options from the player's graphics settings (see setGraphics). */
+  quality: 'high' | 'balanced' | 'light' = 'high';
+  lighting = true;
+  ambient = true;
+  /** Apply the graphics settings: how finely the picture is drawn, the light through the day, and moving weather and sky. */
+  setGraphics(quality: 'high' | 'balanced' | 'light', lighting: boolean, ambient: boolean) {
+    const redo = quality !== this.quality;
+    this.quality = quality; this.lighting = lighting; this.ambient = ambient;
+    if (redo) this.resize();
+  }
+  private glow: HTMLCanvasElement | null = null;
+  /** The light of the hour over the whole scene, then lamps and lit windows once it is getting dark. */
+  private drawLight(game: Game, x0: number, y0: number, x1: number, y1: number) {
+    const ctx = this.ctx, w = game.world;
+    const L = lightAt(CFG.day.startHour + (game.clock / CFG.day.seconds) * CFG.day.hours, game.season.index);
+    // a round of the player's own is always played in fair light
+    const ease = game.owner.active ? 0.45 : 1;
+    const m = (v: number) => Math.round(255 - (255 - v) * ease);
+    if (L.rgb[0] + L.rgb[1] + L.rgb[2] < 760) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = `rgb(${m(L.rgb[0])},${m(L.rgb[1])},${m(L.rgb[2])})`;
       ctx.fillRect(0, 0, this.cw, this.ch);
+      ctx.restore();
     }
+    if (L.gold > 0.02 && game.weather !== 'rain' && game.weather !== 'storm') {
+      // low sun from the upper left: a wide warm wash that fades across the course
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const g = ctx.createLinearGradient(0, 0, this.cw * 0.9, this.ch * 0.9);
+      g.addColorStop(0, `rgba(255,190,96,${0.3 * L.gold * ease})`);
+      g.addColorStop(0.55, `rgba(255,160,80,${0.1 * L.gold * ease})`);
+      g.addColorStop(1, 'rgba(255,150,80,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, this.cw, this.ch);
+      ctx.restore();
+    }
+    const dark = (L.dark - 0.15) / 0.85;
+    if (dark <= 0) return;
+    if (!this.glow) {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+      const c = cv.getContext('2d')!, g = c.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0, 'rgba(255,226,160,1)'); g.addColorStop(0.18, 'rgba(255,196,104,.62)'); g.addColorStop(0.5, 'rgba(255,160,70,.2)'); g.addColorStop(1, 'rgba(255,140,60,0)');
+      c.fillStyle = g; c.fillRect(0, 0, 128, 128);
+      this.glow = cv;
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const ts = this.ts;
+    const lamp = (wx: number, wy: number, up: number, r: number, a: number) => {
+      const p = this.toScreen(wx, wy), R = r * ts;
+      if (p.x < -R || p.y < -R * 2 || p.x > this.cw + R || p.y > this.ch + R * 2) return;
+      ctx.globalAlpha = Math.min(1, a * dark);
+      // the light on the ground, then the lamp itself
+      ctx.drawImage(this.glow!, p.x - R, p.y - R * 0.5, R * 2, R);
+      const k = R * 0.55;
+      ctx.drawImage(this.glow!, p.x - k, p.y - up * ts - k, k * 2, k * 2);
+    };
+    const c = w.clubhouse;
+    if (c) {
+      const spots: [number, number, number, number, number][] = [[2.2, 6.2, 1.5, 3.4, 0.85], [5, 6.2, 1.5, 3.4, 0.85], [7.6, 5.6, 1.4, 3, 0.8], [8.2, 2.6, 1.6, 3, 0.7], [3.6, 8.4, 0.4, 4.4, 0.5]];
+      for (const [dx, dy, up, r, a] of spots) lamp(c.x + (w.clubFlip ? dy : dx), c.y + (w.clubFlip ? dx : dy), up, r, a);
+    }
+    const LIT: Record<string, [number, number, number]> = { lamp: [2.1, 3.2, 0.95], halfway: [0.7, 3, 0.7], restaurant: [0.8, 4, 0.8], academy: [0.8, 3.4, 0.7], tourney: [0.9, 3.6, 0.7], barn: [0.8, 2.6, 0.5], shed: [0.7, 2.2, 0.45], restroom: [0.6, 2, 0.5], fountain: [0.4, 2.4, 0.5] };
+    for (const it of w.items ?? []) {
+      const l = LIT[it.k];
+      if (!l || it.x < x0 - 4 || it.x > x1 + 2 || it.y < y0 - 4 || it.y > y1 + 2) continue;
+      const d = ITEMS[it.k];
+      lamp(it.x + (d.w ?? 1) / 2 + ((d.w ?? 1) > 1 ? 0.6 : 0), it.y + (d.h ?? 1) / 2 + ((d.h ?? 1) > 1 ? 0.6 : 0), l[0], l[1], l[2]);
+    }
+    // small lights at each tee marker so the course can still be read at dusk
+    if (ts > 12) for (const h of w.holes) if (h.open) lamp(h.tee.x + 0.5, h.tee.y + 0.5, 0.2, 1.3, 0.4);
+    ctx.restore();
+    ctx.globalAlpha = 1;
   }
 
   private drawClubEnhancements(game: Game, time: number) {
@@ -2026,6 +2131,7 @@ export class Renderer {
     return { ctx: this.ctx, ts: this.ts, toScreen: (x: number, y: number) => this.toScreen(x, y) };
   }
   private drawDecor(d: Decor) {
+    if (d.kind === 'flowers' && this.season === 3 && this.builtFor && WINTER_SNOW[this.builtFor.region]) return; // no flowers in the snow
     const p = this.toScreen(d.x, d.y);
     const scale = this.ts / 52;
     const sp = d.kind === 'shrub' ? this.shrubs[d.v % this.shrubs.length] : d.kind === 'rock' ? this.rocks[d.v % this.rocks.length] : d.kind === 'flowers' ? this.flowers[d.v % this.flowers.length] : this.reeds[d.v % this.reeds.length];
@@ -2111,7 +2217,18 @@ export class Renderer {
     if (cond < 32 && hh < 0.34) return 4;
     const v = this.treeSpecies(game, x, y, i);
     // autumn turns whole stands of broadleaves, not single trees
-    if (game.season.index === 2 && (v === 0 || v === 8) && vnoise(x / 6, y / 6, 440) > 0.5) return 4;
+    const season = game.season.index;
+    if (v === 7 && season !== 0) return season === 1 ? 0 : season === 2 ? 11 : WINTER_SNOW[game.region] ? 3 : 0; // blossom is for spring
+    if (season === 2 && game.region !== 'desert') {
+      const n = vnoise(x / 6, y / 6, 440) + (hh - 0.5) * 0.22;
+      if (v === 0) return n > 0.62 ? 11 : n > 0.42 ? 10 : n > 0.34 ? 9 : 0;
+      if (v === 8) return n > 0.3 ? 12 : 8;
+      if (v === 1) return n > 0.66 ? 9 : n > 0.52 ? 11 : 1;
+    }
+    // where it snows, half the broadleaves stand bare
+    if (season === 3 && WINTER_SNOW[game.region] && (v === 0 || v === 8 || v === 9) && hh > 0.45) return 3;
+    // a little more blossom in spring
+    if (season === 0 && v === 0 && hh > 0.93 && game.region === 'parkland') return 7;
     return v;
   }
 
@@ -2150,6 +2267,24 @@ export class Renderer {
     for (const i of area.length > 3000 ? area.slice(0, 3000) : area) { const x = i % w.w, y = (i - x) / w.w; for (let dy = -1; dy <= 2; dy++) for (let dx = -1; dx <= 2; dx++) add(x + dx, y + dy); }
     return zone;
   }
+  /** The sprite for a tree this season: in snowy regions winter's trees carry snow, made the first time they are needed. */
+  private snowTrees: { key: string; big: HTMLCanvasElement[]; small: HTMLCanvasElement[] } | null = null;
+  private treeSprite(v: number, small: boolean): HTMLCanvasElement {
+    const amount = this.season === 3 && this.builtFor ? WINTER_SNOW[this.builtFor.region] : 0;
+    if (!amount) return small ? this.treesSmall[v] : this.trees[v];
+    const key = String(amount);
+    if (this.snowTrees?.key !== key) this.snowTrees = { key, big: [], small: [] };
+    const S = this.snowTrees;
+    if (!S.big[v]) {
+      const cv = document.createElement('canvas'); cv.width = TREE_W; cv.height = TREE_H;
+      cv.getContext('2d')!.drawImage(this.trees[v], 0, 0);
+      S.big[v] = snowCap(cv, 0.5 + amount * 0.5);
+      const sm = document.createElement('canvas'); sm.width = TREE_W / 2; sm.height = TREE_H / 2;
+      const sc = sm.getContext('2d')!; sc.imageSmoothingQuality = 'high'; sc.drawImage(cv, 0, 0, sm.width, sm.height);
+      S.small[v] = sm;
+    }
+    return small ? S.small[v] : S.big[v];
+  }
   private drawTree(x: number, y: number, v: number, hh: number) {
     const ctx = this.ctx;
     const ts = this.ts;
@@ -2162,7 +2297,7 @@ export class Renderer {
     // In a dense stand a neighbour's canopy to the lower right already covers this shadow: skip it when zoomed out
     if (ts >= 22 || !this.shaded(x, y)) ctx.drawImage(this.treeShadow, p.x - SHADOW_AX * k, p.y - SHADOW_AY * k, SHADOW_W * k, SHADOW_H * k);
     const small = size * this.dpr < 80;
-    const spr = small ? this.treesSmall[v] : this.trees[v];
+    const spr = this.treeSprite(v, small);
     const h = size * (TREE_H / TREE_W);
     const baseY = h * TREE_BASE;
     // Swaying costs a save/rotate/restore per tree, so it is only worth it when trees are big enough to see it
@@ -3014,15 +3149,29 @@ export class Renderer {
 
   private drawAtmosphere(time: number, season: number, region: string, weather = 'clear') {
     const ctx = this.ctx;
+    const snowy = season === 3 && WINTER_SNOW[region as keyof typeof WINTER_SNOW] > 0;
+    if (snowy && this.ambient && !Renderer.reducedMotion) {
+      // snow: a light flurry on most winter days, a real fall when the forecast calls for rain or a storm
+      const n = weather === 'storm' ? 190 : weather === 'rain' ? 120 : 34;
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath();
+      for (let k = 0; k < n; k++) {
+        const near = 0.5 + hash2(k, 5, 820), r0 = near * 1.9;
+        const x = ((hash2(k, 1, 820) * (this.cw + 60) + Math.sin(time * 0.7 + k * 1.7) * 18 - time * (weather === 'storm' ? 120 : 16) * near) % (this.cw + 60) + this.cw + 60) % (this.cw + 60) - 30;
+        const y = (hash2(k, 2, 820) * (this.ch + 20) + time * (weather === 'storm' ? 150 : 46) * near) % (this.ch + 20) - 10;
+        ctx.moveTo(x + r0, y); ctx.arc(x, y, r0, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
     // the day's weather: grey light and slanting rain, a storm's heavier rain and the odd flash, or a heatwave's glare
     if (weather === 'rain' || weather === 'storm') {
       const storm = weather === 'storm';
       ctx.fillStyle = storm ? 'rgba(30,40,60,0.26)' : 'rgba(60,80,100,0.15)';
       ctx.fillRect(0, 0, this.cw, this.ch);
-      if (!Renderer.reducedMotion) {
+      if (!Renderer.reducedMotion && this.ambient && !snowy) {
         const n = storm ? 150 : 80, len = storm ? 20 : 14, fall = storm ? 950 : 700;
         ctx.strokeStyle = storm ? 'rgba(232,240,250,0.75)' : 'rgba(232,240,250,0.6)';
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
         for (let k = 0; k < n; k++) {
           const x = ((hash2(k, 1, 810) * (this.cw + 80) - time * fall * 0.28) % (this.cw + 80) + this.cw + 80) % (this.cw + 80) - 40;
@@ -3041,7 +3190,7 @@ export class Renderer {
     ctx.fillStyle = tint;
     ctx.fillRect(0, 0, this.cw, this.ch);
     // falling leaves in autumn; no snow in winter (just the cool tint)
-    if (season === 2) {
+    if (season === 2 && this.ambient && !Renderer.reducedMotion && region !== 'desert') {
       const n = 28;
       for (let k = 0; k < n; k++) {
         const sp = 24 + (k % 4) * 8;
@@ -3068,7 +3217,7 @@ export class Renderer {
       }
       this.cloudCv = cv;
     }
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (this.ambient && !Renderer.reducedMotion) {
       const S = Math.max(this.cw, this.ch) * 1.5;
       const ox = ((time * 9) % S), oy = ((time * 4) % S);
       ctx.globalAlpha = 0.9;
@@ -3077,7 +3226,7 @@ export class Renderer {
       ctx.globalAlpha = 1;
     }
     // now and then a small flock crosses the sky: five birds in a loose V, wings beating, with faint shadows on the ground below
-    if (!Renderer.reducedMotion) {
+    if (this.ambient && !Renderer.reducedMotion) {
       const every = 38, cross = 13, t = time % every;
       if (t < cross) {
         const flight = Math.floor(time / every);

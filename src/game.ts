@@ -32,6 +32,9 @@ import { QualityContext, effectiveHoles, holeEnjoyment, holeQuality, playKind, s
 import { setCourseSetup } from './physics';
 import { setUpOpening } from './opening';
 import type { Golfer } from './sim';
+import { DIFFICULTIES, Difficulty } from './rules';
+import { ChallengeState, challengeById, judgeChallenge } from './challenges';
+import { Achievement, checkAchievements } from './achievements';
 
 export interface LogEntry {
   day: number;
@@ -91,6 +94,13 @@ export interface NewGameOptions {
   tutorial?: boolean;
   /** an old disposable practice course; kept so saves from before the guided tutorial can be recognised */
   practice?: boolean;
+  difficulty?: Difficulty;
+  /** free building with money that never runs out */
+  sandbox?: boolean;
+  /** the land to build on, for a chosen land code or a challenge */
+  seed?: number;
+  /** start this challenge (challenges.ts) instead of a club */
+  challenge?: string;
 }
 
 export const STAFF = {
@@ -102,7 +112,9 @@ export type StaffId = keyof typeof STAFF;
 export interface Member { name: string; type: 'beginner' | 'regular' | 'skilled'; visits: number; happiness: number; joined: number; }
 export interface Landing { x: number; y: number; hole: number; bad: boolean; }
 
-export interface Cheer { kind: 'ace' | 'level' | 'daily' | 'streak' | 'request'; title: string; sub: string; reward?: number; }
+/** What a free-building club always has in the bank. */
+export const SANDBOX_CASH = 5_000_000;
+export interface Cheer { kind: 'award' | 'ace' | 'level' | 'daily' | 'streak' | 'request'; title: string; sub: string; reward?: number; }
 export interface Preferences { sound: boolean; music: boolean; haptics: boolean; dailyReports: boolean; /** help tips already shown, by key */ tipsSeen?: string[]; }
 export class Game {
   experience: Experience = freshExperience();
@@ -193,6 +205,10 @@ export class Game {
     this.world = world ?? createWilderness(newLandSeed(seed), opts.region ?? 'parkland');
     if (!world) this.selectedHole = 0;
     this.region = this.world.region;
+    if (opts.difficulty) this.difficulty = opts.difficulty;
+    if (!world) this.cash = DIFFICULTIES[this.difficulty].cash;
+    if (opts.sandbox) { this.sandbox = true; this.cash = SANDBOX_CASH; }
+    if (opts.challenge) this.challenge = { id: opts.challenge, over: false, medal: 0, result: 0, best: false };
     if (opts.name) this.name = opts.name.trim().slice(0, 28) || this.name;
     if (opts.logo) this.logo = opts.logo;
     // A new course starts paused and closed: the player sets it up unhurried and then chooses to open for business.
@@ -326,12 +342,12 @@ export class Game {
     const r = REGIONS[this.region];
     setPhysics(r.wind, r.distance);
     setCourseSetup(this.setup === 'forgiving' ? 0.86 : this.setup === 'championship' ? 1.14 : 1);
-    setCostMultiplier(r.buildMult * constructionFactor(this));
+    setCostMultiplier(r.buildMult * constructionFactor(this) * DIFFICULTIES[this.difficulty].build);
     this.updateWear();
   }
   private updateWear() {
     const r = REGIONS[this.region];
-    this.sim.wearMult = WEATHER[this.weather].wear * (this.upgrades.crew ? CFG.upgrades.crew.wearMultiplier : 1) * r.wear * r.seasonWear[seasonIndex(this.day)] * (this.experience.site.irrigation ? .8 : 1) * (countOf(this.world, 'shed') ? 0.85 : 1) * (countOf(this.world, 'nursery') ? 0.92 : 1) * heatPlan(this);
+    this.sim.wearMult = DIFFICULTIES[this.difficulty].wear * WEATHER[this.weather].wear * (this.upgrades.crew ? CFG.upgrades.crew.wearMultiplier : 1) * r.wear * r.seasonWear[seasonIndex(this.day)] * (this.experience.site.irrigation ? .8 : 1) * (countOf(this.world, 'shed') ? 0.85 : 1) * (countOf(this.world, 'nursery') ? 0.92 : 1) * heatPlan(this);
   }
 
   /** Things guests have asked for, and what putting each right pays (see requests.ts). */
@@ -348,6 +364,12 @@ export class Game {
   prestige = 0;
   /** How the pins and rough are set: forgiving helps beginners, championship rewards skill. */
   setup: 'forgiving' | 'standard' | 'championship' = 'standard';
+  /** The rules this club was founded under (see rules.ts). */
+  difficulty: Difficulty = 'classic';
+  /** Free building: money never runs out, and nothing counts toward records, medals or achievements. */
+  sandbox = false;
+  /** A timed challenge with its own goal (see challenges.ts), or null for an ordinary club. */
+  challenge: ChallengeState | null = null;
   /** What the club has become, worked out each morning from the last week (see identity.ts). Not saved. */
   identity: Identity | null = null;
   /** A snapshot of the club when it was last saved, for the summary a returning player sees (see returns.ts). */
@@ -360,7 +382,10 @@ export class Game {
     this.dirtySave = true;
   }
   /** Weather for any day: deterministic, so the next few days can be forecast. */
-  weatherFor(day: number): Weather { return weatherOn(this.world.landSeed, day, this.region, seasonIndex(day)); }
+  weatherFor(day: number): Weather {
+    if (this.challenge && challengeById(this.challenge.id)?.stormy && day > 1) return day % 3 === 0 ? 'storm' : day % 3 === 1 ? 'rain' : 'clear';
+    return weatherOn(this.world.landSeed, day, this.region, seasonIndex(day));
+  }
   /** What the quality model needs to know about the whole club: carts, and the mix of golfers lately. */
   get qualityCtx(): QualityContext {
     const last = this.days.slice(-5);
@@ -369,7 +394,7 @@ export class Game {
     return { carts: this.upgrades.carts, mix: segmentMix(counts) };
   }
   /** Today's weather. */
-  get weather(): Weather { return weatherOn(this.world.landSeed, this.day, this.region, seasonIndex(this.day)); }
+  get weather(): Weather { return this.weatherFor(this.day); }
   /** A storm has washed out turf and it has not been put right yet. The interface keeps a repair prompt up while this is set. */
   stormDamage = false;
   /** What the new day's weather does to the course, once, as the day begins. */
@@ -588,7 +613,7 @@ export class Game {
   }
   /** Demand per day before price: reputation, season, region, clubhouse, rating and range all count. */
   get dailyBase(): number {
-    return baseDemand(this.openHoles.length) * reputationFactor(this.reputation) * this.regionDef.demand * this.season.demand * this.club.demand * (1 + 0.06 * this.stars) * (this.upgrades.range ? CFG.extras.rangeDemand : 1) * (1 + 0.08 * countOf(this.world, 'carpark')) * WEATHER[this.weather].demand * (this.identity?.top === 'community' && BANDS.every((b) => this.fees[b.id] <= this.fair * b.fair + 1) ? 1.06 : 1) * (1 + this.prestige / 500);
+    return DIFFICULTIES[this.difficulty].demand * baseDemand(this.openHoles.length) * reputationFactor(this.reputation) * this.regionDef.demand * this.season.demand * this.club.demand * (1 + 0.06 * this.stars) * (this.upgrades.range ? CFG.extras.rangeDemand : 1) * (1 + 0.08 * countOf(this.world, 'carpark')) * WEATHER[this.weather].demand * (this.identity?.top === 'community' && BANDS.every((b) => this.fees[b.id] <= this.fair * b.fair + 1) ? 1.06 : 1) * (1 + this.prestige / 500);
   }
   bandArrivals(id: BandId): number {
     const b = BANDS.find((x) => x.id === id)!;
@@ -669,6 +694,8 @@ export class Game {
     if (this.goalTimer >= 0.5) {
       this.goalTimer = 0;
       this.checkGoals();
+      if (this.sandbox) this.cash = SANDBOX_CASH;
+      if (this.challenge) judgeChallenge(this, false);
     }
     if (this.clock >= CFG.day.seconds) this.endDay();
   }
@@ -901,6 +928,7 @@ export class Game {
       this.morning();
     }
     this.startEvent();
+    if (this.challenge) judgeChallenge(this, true);
     this.dirtySave = true;
   }
 
@@ -1041,6 +1069,12 @@ export class Game {
 
   /** Big moments waiting for the interface to celebrate them, oldest first. */
   cheers: Cheer[] = [];
+  /** Achievements newly earned, announced. Called about once a second by the page, and after a round. */
+  awards(): Achievement[] {
+    const got = checkAchievements(this);
+    for (const a of got) this.cheer({ kind: 'award', title: a.title, sub: a.detail + (a.unlock ? ` Unlocked for your crest: ${a.unlock.name}.` : '') });
+    return got;
+  }
   cheer(c: Cheer) {
     this.cheers.push(c);
     if (this.cheers.length > 4) this.cheers.shift();
@@ -1181,6 +1215,8 @@ export class Game {
   openHole(id: number): Validation {
     const h = this.hole(id);
     const v = validateHole(this.world, h);
+    const rule = this.challenge && challengeById(this.challenge.id)?.holeRule?.(h.par);
+    if (rule) { this.notify('bad', rule); return { ...v, ok: false, problems: [rule, ...v.problems] }; }
     if (!v.ok) {
       this.notify('bad', `Hole ${id} can't open yet: ${v.problems[0].split(/(?<=\.) /)[0]} The Course panel shows how to fix it.`);
       return v;
@@ -1409,7 +1445,7 @@ export class Game {
 
   /** Catch up on time spent away: a modest, simplified version of the days that passed. */
   applyAway(seconds: number): { days: number; net: number } | null {
-    if (seconds < CFG.offline.minAwaySeconds) return null;
+    if (seconds < CFG.offline.minAwaySeconds || this.challenge) return null;
     // Time was held when the player left (paused, designing, or the course never opened), so nothing happened while away.
     if (!this.settings.open || this.settings.paused || !this.world.clubhouse) return null;
     const days = Math.min(CFG.offline.maxDays, Math.floor(seconds / CFG.offline.realSecondsPerDay));

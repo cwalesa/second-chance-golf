@@ -25,8 +25,8 @@
   "dependencies": {
     "@capacitor/core": "^6.1.0",
     "@capacitor/ios": "^6.1.0",
-    "@fontsource/nunito": "^5.3.0",
-    "@fontsource/silkscreen": "^5.3.0"
+    "@fontsource/figtree": "^5.3.1",
+    "@fontsource/fraunces": "^5.3.2"
   },
   "description": "Little Links: build a golf course hole by hole. An iPhone game (Capacitor + iOS), playable in the browser while in development."
 }

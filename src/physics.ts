@@ -81,12 +81,12 @@ export interface ShotResult {
 
 const ROLL: Record<number, number> = { [T.FAIRWAY]: 1.4, [T.GREEN]: 1.0, [T.TEE]: 1.2, [T.PATH]: 2.0, [T.BRIDGE]: 0, [T.ROUGH]: 0.3, [T.BUNKER]: 0 };
 
-/** Deterministic outcome of a ball hit from `from` along `angle` for `dist` tiles. */
-export function resolveShot(world: World, from: Pt, angle: number, dist: number): ShotResult {
+/** Deterministic outcome of a ball hit from `from` along `angle` for `dist` tiles. `clearLow` skips the low-tree check, for callers that did their own. */
+export function resolveShot(world: World, from: Pt, angle: number, dist: number, clearLow = false): ShotResult {
   const dx = Math.cos(angle);
   const dy = Math.sin(angle);
   // Trees block the low part of the flight: any tree within the first few tiles in front of the ball.
-  if (dist > 1.2) {
+  if (dist > 1.2 && !clearLow) {
     const lowLen = Math.min(3, dist * 0.3);
     for (let s = 0.8; s <= lowLen; s += 0.3) {
       const px = from.x + dx * s;
