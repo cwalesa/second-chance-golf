@@ -321,7 +321,7 @@ export class UI {
           if (this.mobile) this.tab = 'none';
         }
         else if (el.dataset.act === 'focus') { this.editor.focusHole(); if (this.mobile) this.tab = 'none'; }
-        else if (el.dataset.act === 'playhole') { this.editor.setTool('inspect'); this.game.owner.start(this.game); this.tab = 'none'; }
+        else if (el.dataset.act === 'playhole') this.startRound(false);
         else if (el.dataset.act === 'undo') this.editor.undo();
         else if (el.dataset.act === 'watch') { this.game.selectedGolfer = id; this.game.followGolfer = id; if (this.mobile) this.tab = 'none'; }
         else if (el.dataset.act === 'open') this.openFromPanel(id);
@@ -838,7 +838,7 @@ export class UI {
   /** What the × (or a tap outside the dialog) does: closing is always the safe choice, the same as the dialog's own Cancel or Done. */
   private modalDismiss: () => void = () => {};
   private modalReturn: HTMLElement | null = null;
-  private modal(html: string, onDismiss?: () => void): HTMLElement {
+  modal(html: string, onDismiss?: () => void): HTMLElement {
     const m = this.$('modal');
     const wasOpen = !m.hidden;
     m.hidden = false;
@@ -878,6 +878,15 @@ export class UI {
     const back = this.modalReturn;
     this.modalReturn = null;
     if (back && back.isConnected) back.focus({ preventScroll: true });
+  }
+  /** Begin a round of the player's own: one hole, the whole course, or a match. */
+  startRound(all: boolean, rival?: string) {
+    this.editor.setTool('inspect');
+    this.menuOpen = false;
+    this.tab = 'none';
+    this.game.owner.start(this.game, all, false, rival);
+    this.refresh(true);
+    this.editor.focusHole();
   }
   openMenu() {
     const g = this.game;

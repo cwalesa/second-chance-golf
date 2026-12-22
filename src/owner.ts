@@ -131,7 +131,7 @@ export class OwnerRound {
     // struck to run a foot and a half past where it is aimed, as a good putt is
     const d = (Math.min(Math.hypot(dx, dy), this.reach(g)) + 0.05) * pace;
     const out: Pt[] = [];
-    for (let i = 0; i <= 32; i++) { const t = i / 32, r = d * t, b = 0.12 * Math.pow(r, 1.5); out.push({ x: this.ball.x + Math.cos(a) * r + s.x * b, y: this.ball.y + Math.sin(a) * r + s.y * b }); }
+    for (let i = 0; i <= 32; i++) { const t = i / 32, r = d * t, b = 0.16 * Math.pow(r, 1.5); out.push({ x: this.ball.x + Math.cos(a) * r + s.x * b, y: this.ball.y + Math.sin(a) * r + s.y * b }); }
     return out;
   }
   /** The club that suits the shot left. */
@@ -238,16 +238,18 @@ export class OwnerRound {
     const side = Math.sign(timingOffset) * miss;
     this.lastStrike = miss < .12 ? 'Pure strike' : miss < .4 ? 'Solid contact' : timingOffset < 0 ? 'Early · pulled left' : 'Late · pushed right';
     const skills = profile().golfer.skills;
-    let d = Math.min(this.distance, this.reach(g)) * (1 - miss * .12);
-    const angle = Math.atan2(this.aim.y - this.ball.y, this.aim.x - this.ball.x) + side * .13;
+    // the tutorial forgives a mistimed strike; a round of your own asks for a better one
+    const pull = this.guided || this.club === 'putter' ? .13 : .24;
+    let d = Math.min(this.distance, this.reach(g)) * (1 - miss * (this.guided ? .12 : .22));
+    const angle = Math.atan2(this.aim.y - this.ball.y, this.aim.x - this.ball.x) + side * pull;
     let holed = false, bow = 0, path: Pt[] | undefined;
     let shot: ShotResult;
     const putt = this.club === 'putter', sh = SHAPES[this.shape];
     if (putt && !this.guided) {
       // the ball runs where it is sent: the line, the slope and the pace decide it, not a die roll
       const rough = lie.kind === 'green' ? 1 : 0.55;
-      path = this.puttPath(g, this.aim, side * .13 + this.rng.normal() * 0.006, rough * (1 - miss * 0.1 + this.rng.normal() * 0.012));
-      const catchR = 0.05 + skills.touch * 0.008;
+      path = this.puttPath(g, this.aim, side * .13 + this.rng.normal() * 0.012, rough * (1 - miss * 0.16 + this.rng.normal() * 0.03));
+      const catchR = 0.03 + skills.touch * 0.006;
       for (let i = 1; i < path.length; i++) {
         const a = path[i - 1], b = path[i], L = Math.hypot(b.x - a.x, b.y - a.y) || 1e-6;
         const t = Math.max(0, Math.min(1, ((cup.x - a.x) * (b.x - a.x) + (cup.y - a.y) * (b.y - a.y)) / (L * L)));
@@ -273,7 +275,7 @@ export class OwnerRound {
       holed = shot.kind === 'ok' && Math.hypot(shot.end.x - cup.x, shot.end.y - cup.y) < .18;
     } else {
       const tough = lie.kind === 'rough' || lie.kind === 'bunker';
-      const spread = 0.8 * (1 - skills.accuracy * 0.09) * sh.spread * (1 + (lie.dispF - 1) * (tough ? 1 - skills.recovery * 0.13 : 1)) * (0.7 + miss * 0.9);
+      const spread = 1.35 * (1 - skills.accuracy * 0.09) * sh.spread * (1 + (lie.dispF - 1) * (tough ? 1 - skills.recovery * 0.13 : 1)) * (0.7 + miss * 0.9);
       const a2 = angle + this.rng.normal() * 0.03 * spread;
       d = Math.max(0.3, d * (1 + this.rng.normal() * 0.03 * spread));
       const w = this.drift(d);

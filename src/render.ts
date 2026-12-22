@@ -17,6 +17,8 @@ import type { Painter } from './art/buildings';
 import { ToolId } from './editing';
 import { Palette, REGIONS, RGB } from './progression';
 import { chunky, INK_RGB } from './art/ink';
+import { SHAPES, curveAt } from './owner';
+import { profile } from './profile';
 import { WINTER_SNOW, lightAt, seasonPalette, snowCap } from './art/season';
 
 interface Decor { x: number; y: number; kind: 'shrub' | 'rock' | 'flowers' | 'reeds'; v: number; i: number }
@@ -1914,6 +1916,7 @@ export class Renderer {
       }
       items.push({ y: g.rx + g.ry, draw: () => this.drawGolfer(g, g.id === game.selectedGolfer, game.sim.now, this.puttingSpot(game, g), this.aimSide(game, g)) });
     }
+    for (const o of this.ownerFigures(game)) items.push(o);
     items.sort((a, b) => a.y - b.y);
     for (const it of items) it.draw();
 
@@ -2020,6 +2023,49 @@ export class Renderer {
     }
   }
 
+  /** The player standing over their ball in a round of their own, and the rival they are playing, as figures to sort in with everything else. */
+  private ownerFigures(game: Game): { y: number; draw: () => void }[] {
+    const o = game.owner;
+    if (!o.active || (o.completed && !o.flight && !o.trail.length)) return [];
+    const now = performance.now() / 1000, since = now - o.struckAt;
+    const base = o.flight ? o.flight.from : o.ball;
+    const figure = (id: number, x: number, y: number, phase: string, outfit: string, extra: object) => ({ id, name: '', type: 'skilled', x, y, rx: x, ry: y, px: x, py: y, dir: 1, walkT: 0, phase, phaseTime: 9, timer: 0, ball: base, ballVisible: true, flight: null, swingT: 0, outfit, stats: {}, ...extra }) as unknown as Golfer;
+    const out: { y: number; draw: () => void }[] = [];
+    const putt = o.flight ? o.flight.putt : o.club === 'putter';
+    const target = o.flight ? o.flight.shot.end : o.aim ?? { x: base.x + 1, y: base.y - 1 };
+    const side = (target.x - base.x) - (target.y - base.y) < -0.2 ? -1 : 1;
+    const x = base.x - 0.45, y = base.y + 0.15;
+    if (!o.completed || o.flight) {
+      const swinging = o.swing.active;
+      // the club is drawn back as the marker moves and waits at the top; after the strike it goes through
+      const phase = o.flight ? (since < 0.12 ? 'swing' : 'flight') : swinging ? 'swing' : 'address';
+      const g = figure(900001, x, y, phase, '#2c6b4f', { swingT: o.flight ? 0.28 + since : Math.min(0.27, 0.27 * Math.min(1, o.swing.elapsed / 0.35)), flight: o.flight ? { from: base, t: Math.max(0, since - 0.12), tAir: 9, tRoll: 9, putt } : null });
+      this.stance.set(g.id, { m: 1, side, t: now });
+      out.push({ y: x + y, draw: () => this.drawGolfer(g, false, now, putt, side) });
+    }
+    if (o.rival && o.rival.colors) {
+      const rx = base.x - 1.9 * side, ry = base.y + 1.5;
+      const r = figure(900100 + o.rival.id.length * 7 + o.rival.id.charCodeAt(0), rx, ry, 'queue', o.rival.colors[0], { ballVisible: false });
+      out.push({ y: rx + ry, draw: () => this.drawGolfer(r, false, now, false, side) });
+    }
+    return out;
+  }
+  /** Small chevrons on the green around the cup, pointing the way the ground falls: longer and brighter where it falls faster. */
+  private drawGreenRead(game: Game, slope: Pt) {
+    const o = game.owner, h = game.world.holes.find((x) => x.id === o.holeId), k = Math.hypot(slope.x, slope.y);
+    if (!h || k < 0.05) return;
+    const ctx = this.ctx, w = game.world, ts = this.ts, ux = slope.x / k, uy = slope.y / k;
+    const cx = (o.ball.x + h.cup.x + 0.5) / 2, cy = (o.ball.y + h.cup.y + 0.5) / 2, R = Math.max(2, Math.hypot(o.ball.x - cx, o.ball.y - cy) + 1);
+    const drift = Renderer.reducedMotion ? 0.5 : (this.time * 0.5 * k) % 1;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(1.4, ts * 0.045);
+    for (let gy = Math.floor(cy - R); gy <= cy + R; gy++) for (let gx = Math.floor(cx - R); gx <= cx + R; gx++) {
+      if (!inBounds(w, gx, gy) || w.terrain[gy * w.w + gx] !== T.GREEN) continue;
+      const mx = gx + 0.5 + ux * (drift - 0.5) * 0.7, my = gy + 0.5 + uy * (drift - 0.5) * 0.7, L = 0.12 + 0.12 * k;
+      const a = this.toScreen(mx - ux * L - uy * L * 0.7, my - uy * L + ux * L * 0.7), b = this.toScreen(mx, my), c = this.toScreen(mx - ux * L + uy * L * 0.7, my - uy * L - ux * L * 0.7);
+      ctx.strokeStyle = `rgba(20,66,42,${(0.22 + 0.34 * k) * Math.sin(Math.max(0.05, drift) * Math.PI)})`;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.stroke();
+    }
+  }
   private drawStudio(game: Game) {
     const ctx = this.ctx, ts = this.ts;
     ctx.save();
@@ -2074,29 +2120,86 @@ export class Renderer {
     }
     const owner = game.owner;
     if (owner.active) {
-      const f = owner.flight, ball = f ? { x: f.from.x + (f.shot.air.x - f.from.x) * f.t, y: f.from.y + (f.shot.air.y - f.from.y) * f.t } : owner.ball;
-      const p = this.toScreen(ball.x, ball.y);
+      const f = owner.flight, at = owner.ballAt();
+      const p = this.toScreen(at.x, at.y);
+      const putting = owner.club === 'putter';
+      if (!owner.guided && !f && !owner.completed && putting) this.drawGreenRead(game, owner.slope(game));
       if (owner.aim && !f && !owner.completed) {
-        const d = owner.distance, range = owner.reach(game), scale = Math.min(1, range / Math.max(.01, d));
-        const aim = this.toScreen(owner.ball.x + (owner.aim.x - owner.ball.x) * scale, owner.ball.y + (owner.aim.y - owner.ball.y) * scale);
-        ctx.strokeStyle = '#fff0b1'; ctx.lineWidth = 2; ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(aim.x, aim.y); ctx.stroke(); ctx.setLineDash([]);
-        ctx.strokeStyle = '#fff6d6'; ctx.beginPath(); ctx.ellipse(aim.x, aim.y, Math.max(5, ts * .8), Math.max(4, ts * .5), 0, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = '#102d22e6'; ctx.fillRect(aim.x - 39, aim.y - 33, 78, 22); ctx.fillStyle = '#fff2d1'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center'; ctx.fillText(Math.round(Math.min(d, range) * 10) + ' yards', aim.x, aim.y - 18);
+        const land = owner.landingPoint(game)!;
+        const aim = this.toScreen(land.x, land.y);
+        ctx.lineCap = 'round';
+        if (putting && !owner.guided) {
+          // the start of the line the putt will take; the end of it is for the player to read (a better touch shows more)
+          const path = owner.puttPath(game), show = Math.min(path.length, Math.round(path.length * (0.5 + profile().golfer.skills.touch * 0.07)));
+          for (const [w, col] of [[5, 'rgba(16,40,28,.45)'], [2.5, '#fff6d6']] as const) {
+            ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath();
+            for (let i = 0; i < show; i++) { const q = this.toScreen(path[i].x, path[i].y); if (i) ctx.lineTo(q.x, q.y); else ctx.moveTo(q.x, q.y); }
+            ctx.stroke();
+          }
+          ctx.strokeStyle = '#ffe08a'; ctx.lineWidth = 2; const r = Math.max(5, ts * 0.12);
+          ctx.beginPath(); ctx.moveTo(aim.x - r, aim.y - r * 0.6); ctx.lineTo(aim.x + r, aim.y + r * 0.6); ctx.moveTo(aim.x + r, aim.y - r * 0.6); ctx.lineTo(aim.x - r, aim.y + r * 0.6); ctx.stroke();
+        } else {
+          const drift = owner.guided || putting ? { x: 0, y: 0 } : owner.drift(Math.hypot(land.x - owner.ball.x, land.y - owner.ball.y));
+          const end = { x: land.x + drift.x, y: land.y + drift.y };
+          const D = Math.hypot(end.x - owner.ball.x, end.y - owner.ball.y), sh = SHAPES[owner.shape];
+          const bow = owner.guided || putting ? 0 : sh.bow * Math.min(1, D / 22);
+          // the flight as it would go, drawn in the air, with its shadow line along the ground
+          const apex = putting ? 0 : (0.6 + D * 0.17) * (owner.guided ? 0 : sh.apex);
+          const line = (lift: number) => { ctx.beginPath(); for (let i = 0; i <= 36; i++) { const t = i / 36, c = curveAt(owner.ball, end, t, bow), q = this.toScreen(c.x, c.y), y = q.y - Math.sin(Math.pow(t, 0.85) * Math.PI) * apex * ts * lift; if (i) ctx.lineTo(q.x, y); else ctx.moveTo(q.x, y); } ctx.stroke(); };
+          ctx.strokeStyle = apex ? 'rgba(16,40,28,.4)' : 'rgba(255,240,177,.95)'; ctx.lineWidth = 2; ctx.setLineDash([5, 6]); line(0); ctx.setLineDash([]);
+          if (apex) { ctx.strokeStyle = 'rgba(255,246,214,.95)'; ctx.lineWidth = 2.5; line(1); }
+          const e = this.toScreen(end.x, end.y), R = Math.max(9, ts * (0.7 + D * 0.035));
+          if (Math.hypot(e.x - aim.x, e.y - aim.y) > 5) {
+            // where it is aimed, and the breeze carrying it from there
+            ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 4]);
+            ctx.beginPath(); ctx.moveTo(aim.x, aim.y); ctx.lineTo(e.x, e.y); ctx.stroke(); ctx.setLineDash([]);
+            ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(aim.x, aim.y, 3, 0, Math.PI * 2); ctx.fill();
+          }
+          ctx.fillStyle = 'rgba(255,240,177,.22)'; ctx.strokeStyle = '#fff6d6'; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.ellipse(e.x, e.y, R, R * 0.58, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          const label = `${Math.round(Math.hypot(land.x - owner.ball.x, land.y - owner.ball.y) * 10)} yards`;
+          ctx.font = '800 12px Figtree, system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          const lw = ctx.measureText(label).width + 16, ly = e.y + R * 0.58 + 15;
+          ctx.fillStyle = 'rgba(18,45,33,.9)'; ctx.beginPath(); ctx.roundRect(e.x - lw / 2, ly - 11, lw, 22, 11); ctx.fill();
+          ctx.fillStyle = '#fff2d1'; ctx.fillText(label, e.x, ly + 0.5); ctx.textBaseline = 'alphabetic';
+        }
       }
-      const z = f && !f.putt ? Math.sin(f.t * Math.PI) * ts * 3 : 0;
-      ctx.fillStyle = '#0005'; ctx.beginPath(); ctx.ellipse(p.x, p.y + 2, 5, 2.5, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = '#d4ae5c'; ctx.lineWidth = 2; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(p.x, p.y - z, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      if (!f) { ctx.strokeStyle = '#f8e1a1'; ctx.beginPath(); ctx.arc(p.x, p.y, 12 + Math.sin(this.time * 3) * 2, 0, Math.PI * 2); ctx.stroke(); }
+      // the tracer, then the ball: its shadow on the ground and the ball itself at its height
+      const tr = owner.trail;
+      if (tr.length > 1 && (f || (owner.landing && performance.now() - owner.landing.t < 1400))) {
+        const fade = f ? 1 : 1 - (performance.now() - owner.landing!.t) / 1400;
+        ctx.lineCap = 'round';
+        for (let i = 1; i < tr.length; i++) {
+          const a = this.toScreen(tr[i - 1].x, tr[i - 1].y), b = this.toScreen(tr[i].x, tr[i].y), k = i / tr.length;
+          ctx.strokeStyle = `rgba(255,248,222,${(0.15 + 0.75 * k) * fade})`; ctx.lineWidth = 1 + 2.6 * k;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y - tr[i - 1].z * ts); ctx.lineTo(b.x, b.y - tr[i].z * ts); ctx.stroke();
+        }
+      }
+      const br = Math.max(3.2, Math.min(6, ts * 0.11)), z = at.z * ts;
+      if (!(owner.completed && !f)) {
+        ctx.fillStyle = `rgba(6,24,14,${0.4 / (1 + at.z * 0.25)})`; ctx.beginPath(); ctx.ellipse(p.x + z * 0.06, p.y + 2, br * (1 + at.z * 0.05), br * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#29483a'; ctx.lineWidth = 1.2; ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(p.x, p.y - z, br * (1 + at.z * 0.03), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+      // turf, sand, water or leaves thrown up where it came down
+      if (f && !f.putt && f.t >= f.air) {
+        const k = (f.t - f.air) / Math.max(0.12, 1 - f.air), q = this.toScreen(f.shot.air.x, f.shot.air.y);
+        if (k < 1) {
+          const tt = game.world.terrain[Math.floor(f.shot.air.y) * game.world.w + Math.floor(f.shot.air.x)];
+          ctx.fillStyle = f.shot.kind === 'water' || tt === T.WATER ? 'rgba(214,240,246,.9)' : tt === T.BUNKER ? 'rgba(240,222,170,.95)' : 'rgba(150,184,96,.9)';
+          for (let i = 0; i < 9; i++) { const a = (i / 9) * Math.PI * 2, r = ts * (0.15 + 0.5 * k); ctx.globalAlpha = 1 - k; ctx.beginPath(); ctx.arc(q.x + Math.cos(a) * r, q.y + Math.sin(a) * r * 0.5 - Math.sin(k * Math.PI) * ts * (0.3 + (i % 3) * 0.14), Math.max(1.5, ts * 0.06), 0, Math.PI * 2); ctx.fill(); }
+          ctx.globalAlpha = 1;
+        }
+      }
       // where the shot finished: a flag of words over the ball for a few seconds (and for good while the round waits on the player)
       const L = owner.landing;
-      if (L && !f && !owner.completed && (performance.now() - L.t < 6000 || game.owner.guided)) {
+      if (L && !f && !owner.completed && (performance.now() - L.t < 3500 || game.owner.guided)) {
         const where = L.lie === 'cup' ? 'In the hole' : L.penalty ? 'Penalty: dropped here' : L.lie === 'green' ? 'On the green' : L.lie === 'fairway' ? 'Fairway' : L.lie === 'bunker' ? 'In the sand' : L.lie === 'rough' ? 'Light rough' : L.lie;
-        const text = `${where} · ${L.left} yd to the pin`;
+        const text = `${where} · ${L.lie === 'green' && !owner.guided ? `${Math.max(1, Math.round(Math.hypot(game.hole(owner.holeId).cup.x + 0.5 - L.at.x, game.hole(owner.holeId).cup.y + 0.5 - L.at.y) * 30))} ft` : `${L.left} yd`} to the pin`;
         ctx.font = '800 12px system-ui, sans-serif';
-        const wd = ctx.measureText(text).width + 18;
-        ctx.fillStyle = 'rgba(16,45,34,.92)'; ctx.beginPath(); ctx.roundRect(p.x - wd / 2, p.y - 44, wd, 24, 12); ctx.fill();
+        const wd = ctx.measureText(text).width + 18, lx = Math.max(wd / 2 + 8, Math.min(this.cw - wd / 2 - 8, p.x));
+        ctx.fillStyle = 'rgba(16,45,34,.92)'; ctx.beginPath(); ctx.roundRect(lx - wd / 2, p.y - 44, wd, 24, 12); ctx.fill();
         ctx.strokeStyle = '#f8e1a1'; ctx.lineWidth = 1.5; ctx.stroke();
-        ctx.fillStyle = '#fff4d4'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, p.x, p.y - 31.5); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = '#fff4d4'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, lx, p.y - 31.5); ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
         ctx.strokeStyle = 'rgba(248,225,161,.9)'; ctx.beginPath(); ctx.moveTo(p.x, p.y - 20); ctx.lineTo(p.x, p.y - 8); ctx.stroke();
       }
     }
@@ -2521,7 +2624,7 @@ export class Renderer {
     const shoulderW = 0.115 * (1 - 0.4 * Math.abs(twist));
     const HR = 0.1; // head radius
     const headC = { x: shoulder.x + lean * 0.25 + twist * 0.012 + shake, y: shoulder.y - 0.135 + droop };
-    const shirt = look.top === 2 ? '#f4efe0' : gt.shirt;
+    const shirt = g.outfit ?? (look.top === 2 ? '#f4efe0' : gt.shirt);
     const skinShade = 'rgba(120,70,40,0.28)';
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
