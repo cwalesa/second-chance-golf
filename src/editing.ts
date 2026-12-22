@@ -39,7 +39,7 @@ export const TOOL_INFO: Record<ToolId, { label: string; hint: string }> = {
   decor: { label: 'Decorate', hint: 'Tap the rough to place it. Tap a placed item again to remove it and get your money back.' },
   green: { label: 'Green', hint: 'Expand or reshape a putting surface. Costs $24 per tile. Cannot overwrite tees or paths.' },
   path: { label: 'Cart path', hint: 'Lay a cart path for $8 per tile. Paint it across water to build a bridge. Golfers walk faster on paths. Paint rough over a path to remove it.' },
-  bend: { label: 'Shape hole', hint: 'Drag the tee, the green or any bend. Pull a plus sign to add a bend. $40 per new or moved bend. Nothing is built until you tap Build.' },
+  bend: { label: 'Shape hole', hint: 'Tap a pin to pick it up, then drag it. Tap a plus sign to add a bend. $40 per new or moved bend. Nothing is built until you tap Build.' },
   inspect: { label: 'Inspect', hint: 'Tap a hole, a golfer or a tile to see details.' },
   pan: { label: 'Move map', hint: 'Drag to move the map, pinch to zoom. Tap a hole to shape it.' },
   fairway: { label: 'Fairway', hint: 'Paint mown fairway. Replaces rough, sand and water.' },
@@ -51,7 +51,7 @@ export const TOOL_INFO: Record<ToolId, { label: string; hint: string }> = {
   repair: { label: 'Repair turf', hint: 'Reseed worn or overgrown ground. Greens cost double.' },
   tee: { label: 'Move tee', hint: 'Build the selected hole a new tee box.' },
   cup: { label: 'Move cup', hint: 'Cut a new green and cup for the selected hole.' },
-  build: { label: 'New hole', hint: 'Drag from the tee to the green, or tap each one. A fairway is laid between them.' },
+  build: { label: 'New hole', hint: 'Tap where the tee goes, then where the green goes. A fairway is laid between them.' },
   land: { label: 'Buy land', hint: 'Tap a parcel beyond your boundary to see what is there and what it costs.' },
 };
 

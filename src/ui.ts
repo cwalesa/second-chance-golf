@@ -42,9 +42,7 @@ type Tab = 'journey' | 'build' | 'course' | 'guests' | 'money' | 'events' | 'clu
 const SIDE_TABS: Tab[] = ['build', 'course', 'guests', 'money', 'club', 'events', 'journey'];
 /** Plain help for each tool, the first time it is picked. */
 const TOOL_TIPS: Partial<Record<string, string>> = {
-  build: 'Drag from the tee to the green, or tap each one. Then drag any pin, or pull a plus sign to bend the hole.',
-  bend: 'Drag the tee, green or a bend. Pull a plus sign to add a bend. Two fingers move the map.',
-  fairway: 'One finger paints, two fingers move the map. Golfers aim for the fairway.',
+  fairway: 'Move the map to the right spot, tap Paint, then draw with one finger. Tap Move to stop painting.',
   green: 'Paint to grow or reshape a green. Bigger greens are easier to hit.',
   bunker: 'Paint sand beside greens and landing areas. Keep a clear way to the green.',
   water: 'Paint ponds and streams. Golfers can play over water but cannot walk through it.',
@@ -136,6 +134,9 @@ export class UI {
     return document.getElementById(id)!;
   }
 
+  /** When the bottom panel last changed places with the tools. */
+  private layoutAt = -1e9;
+  private panelKey = '';
   private buildTools() {
     const mk = (id: ToolId, label?: string, cls = '') => `<button class="tool ${cls}" data-tool="${id}" title="${TOOL_INFO[id].label}: ${TOOL_INFO[id].hint}" aria-label="${TOOL_INFO[id].label}">${id === 'inspect' || id === 'pan' || id === 'bend' ? svg(id) : `<canvas class="terrain-thumb" data-thumbnail="${id}" width="112" height="74"></canvas>`}<span>${label ?? TOOL_INFO[id].label}</span></button>`;
     const cat = (id: ToolCat, label: string) => `<button class="cat" data-cat="${id}">${label}</button>`;
@@ -151,10 +152,20 @@ export class UI {
     bb.id = 'brushbar';
     bb.setAttribute('role', 'group');
     bb.setAttribute('aria-label', 'Brush size');
-    bb.innerHTML = BRUSH_RADII.map((_, i) => `<button data-brush="${i}" title="${brushNames[i]} brush" aria-label="${brushNames[i]} brush"><i style="width:${7 + i * 6}px;height:${7 + i * 6}px"></i></button>`).join('');
+    bb.innerHTML = `<span class="pen" role="group" aria-label="What one finger does"><button data-pen="0">${svg('pan')}<span>Move</span></button><button data-pen="1">${icon('brush')}<span>Paint</span></button></span>` + BRUSH_RADII.map((_, i) => `<button data-brush="${i}" title="${brushNames[i]} brush" aria-label="${brushNames[i]} brush"><i style="width:${7 + i * 6}px;height:${7 + i * 6}px"></i></button>`).join('');
     document.getElementById('app')!.append(bb);
+    const zb = document.createElement('div');
+    zb.id = 'zoombar';
+    zb.setAttribute('role', 'group');
+    zb.setAttribute('aria-label', 'Zoom');
+    zb.innerHTML = '<button data-zoom="in" aria-label="Zoom in">+</button><button data-zoom="out" aria-label="Zoom out">−</button>';
+    document.getElementById('app')!.append(zb);
+    zb.addEventListener('click', (e) => { const z = (e.target as HTMLElement).closest('button')?.dataset.zoom; if (z) this.editor.zoomStep(z === 'in' ? 1.6 : 1 / 1.6); });
+    // controls that have just appeared or moved ignore the tail of the tap that brought them up
+    for (const el of [this.$('confirm'), this.$('tools')]) el.addEventListener('click', (e) => { if (e.isTrusted && performance.now() - this.layoutAt < 400) { e.stopPropagation(); e.preventDefault(); } }, true);
     bb.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest('button');
+      if (b?.dataset.pen) { this.editor.setPen(b.dataset.pen === '1'); this.refresh(true); return; }
       if (b?.dataset.brush) { this.editor.setBrush(Number(b.dataset.brush)); this.refresh(true); }
     });
     this.$('tools').querySelectorAll<HTMLCanvasElement>('canvas[data-thumbnail]').forEach(c => paintToolTile(c,c.dataset.thumbnail as ToolId));
@@ -200,7 +211,7 @@ export class UI {
   }
 
   private buildTop() {
-    const speeds: [number, string][] = [[0, 'II'], [1, '1×'], [3, '3×'], [8, '8×']];
+    const speeds: [number, string][] = [[0, 'II'], [0.5, '½×'], [1, '1×'], [3, '3×']];
     this.$('top').innerHTML = `
       <button class="brand" id="brandBtn" aria-label="Club menu"><canvas width="68" height="68" id="topLogo"></canvas><span id="clubName"></span></button>
       <div class="sep"></div>
@@ -226,7 +237,7 @@ export class UI {
       if (b.dataset.speed !== undefined) this.setTimeSpeed(Number(b.dataset.speed));
       if (b.id === 'menuBtn' || b.id === 'brandBtn') this.openMenu();
       // the speed button steps through the running speeds; picking one also resumes a paused course
-      if (b.id === 'spd') { const order = [1, 3, 8], at = order.indexOf(this.game.settings.speed); this.setTimeSpeed(order[(at + 1) % order.length]); this.refresh(true); }
+      if (b.id === 'spd') { const order = [0.5, 1, 3], at = order.indexOf(this.game.settings.speed); this.setTimeSpeed(order[(at + 1) % order.length]); this.refresh(true); }
     });
     const stopRepeat = () => {
       if (this.repeat) window.clearInterval(this.repeat);
@@ -469,7 +480,7 @@ export class UI {
     const tabs = ['build', 'course', 'guests', 'money', 'club', 'events', 'journey'];
     this.$('nav').innerHTML = tabs.map((t) => `<button data-nav="${t}" aria-label="${TAB_LABEL[t]}" title="${TAB_LABEL[t]}">${pic(t)}<span>${TAB_LABEL[t]}</span><small>${TAB_SUB[t]}</small></button>`).join('');
     // Phone: the destinations live in a menu window that the corner button opens, under a title bar with its own close control.
-    this.$('nav').insertAdjacentHTML('afterbegin', `<div class="mhead"><b>Menu</b><button class="mclose" data-m="close" aria-label="Close menu">${icon('close')}</button></div><div class="mspeed" role="group" aria-label="Game speed"><button data-mspeed="0">${icon('pause')}<span>Pause</span></button><button data-mspeed="1">${icon('play')}<span>Play</span></button><button data-mspeed="3">${icon('fast')}<span>Fast</span></button></div>`);
+    this.$('nav').insertAdjacentHTML('afterbegin', `<div class="mhead"><b>Menu</b><button class="mclose" data-m="close" aria-label="Close menu">${icon('close')}</button></div><div class="mspeed" role="group" aria-label="Game speed"><button data-mspeed="0">${icon('pause')}<span>Pause</span></button><button data-mspeed="0.5">${icon('play')}<span>Play</span></button><button data-mspeed="1">${icon('fast')}<span>Fast</span></button></div>`);
     this.$('nav').insertAdjacentHTML('beforeend', `<button class="mset" data-m="settings">Help and settings</button>`);
     const fab = document.createElement('button');
     fab.id = 'fab';
@@ -583,7 +594,7 @@ export class UI {
     head.addEventListener('pointermove', (e) => {
       if (e.pointerId !== id) return;
       const dy = e.clientY - startY;
-      if (Math.abs(dy) > 6) moved = true;
+      if (Math.abs(dy) > 14) moved = true;
       if (!moved) return;
       const hs = this.sheetHeights();
       this.sheetDragH = Math.max(hs.peek, Math.min(hs.full, startH - dy));
@@ -707,7 +718,7 @@ export class UI {
     const bendTool = shaping && this.editor.tool === 'bend';
     const placing = !p && !bendTool && this.editor.isPlacement && !this.game.owner.active && (!this.mobile || this.tab === 'build' || this.tab === 'none');
     const hn = this.game.selectedHole;
-    const hint = this.editor.tool === 'tee' ? `Tap where hole ${hn}'s new tee goes` : this.editor.tool === 'cup' ? `Tap where hole ${hn}'s new green goes` : this.editor.tool === 'bend' ? `Tap a new turning point for hole ${hn}` : this.editor.buildStarted ? 'Drag or tap to place the green' : 'Drag from the tee to the green, or tap each one';
+    const hint = this.editor.tool === 'tee' ? `Tap where hole ${hn}'s new tee goes` : this.editor.tool === 'cup' ? `Tap where hole ${hn}'s new green goes` : this.editor.tool === 'bend' ? `Tap a new turning point for hole ${hn}` : this.editor.buildStarted ? 'Now tap where the green goes' : 'Tap where the tee goes';
     const building = this.editor.tool === 'build';
     const nh = p?.newHole;
     const ui = this.editor.overlay.bendUi;
@@ -740,7 +751,10 @@ export class UI {
         ? `<span class="cf-group cf-shapes" role="group" aria-label="Shape"><b>Shape</b>${sh('straight', 'Straight', 'M12 21V4')}${sh('left', 'Dogleg left', 'M17 21V12L7 4')}${sh('right', 'Dogleg right', 'M7 21V12L17 4')}${sh('s', 'S-bend', 'M9 21L8 15L16 9L15 3')}${sel >= 0 && sel < bends.length ? `<button class="mini wide warn" id="cfRemove" aria-label="Remove bend">Remove</button>` : `<button class="mini wide" id="cfBend" ${bends.length >= MAX_BENDS ? 'disabled' : ''}>+ Bend</button>`}</span>`
         : '';
       const status = problem ? `<span class="cf-sub bad">${escapeHtml(problem)}</span>` : short > 0 ? `<span class="cf-sub bad">You need ${fmtMoney(short)} more.</span>` : noteLine;
-      const tip = !problem && !noteLine && verdict[0]?.tip ? `<span class="cf-hint">${escapeHtml(verdict[0].tip)}</span>` : '';
+      const seenPins = this.game.preferences.tipsSeen?.includes('pins');
+      if (ed.held && !seenPins) (this.game.preferences.tipsSeen ??= []).push('pins');
+      const how = !shaping ? '' : ed.held ? `Drag the ${ed.held.kind === 'cup' ? 'green (G)' : ed.held.kind === 'tee' ? 'tee (T)' : 'bend'} pin to move it. Dragging anywhere else moves the map.` : !seenPins ? 'Tap a pin to pick it up, or a plus sign to bend the hole.' : '';
+      const tip = !problem && !noteLine && how ? `<span class="cf-hint">${how}</span>` : !problem && !noteLine && verdict[0]?.tip ? `<span class="cf-hint">${escapeHtml(verdict[0].tip)}</span>` : '';
       const idea = building ? nh ? `<button class="btn cf-ic" id="cfIdea" aria-label="Another idea">${icon('dice')}</button>` : '<button class="btn" id="cfIdea">Suggest a hole</button>' : '';
       html = `<div class="cf-head"><span class="cf-text"><b>${escapeHtml(title)}</b><span class="cf-sub">${facts}</span></span>${rate}<button class="cf-x" id="${p ? 'cfNo' : 'cfStop'}" aria-label="${p ? 'Cancel' : 'Stop'}">✕</button></div>${status}${tip}<div class="cf-row">${pars}${widths}</div>${shapes ? `<div class="cf-row">${shapes}</div>` : ''}<div class="cf-row cf-acts">${shaping || ed.buildStarted ? steps : ''}${idea}${nh || !building ? buildBtn : ''}</div>`;
     } else if (p) {
@@ -750,6 +764,8 @@ export class UI {
     const showing = !!(p || placing || bendTool);
     document.body.classList.toggle('confirming-plan', showing && !this.editor.bGhost && (holeCard || placing || !this.editor.isPaint));
     el.classList.toggle('hole-card', holeCard);
+    const layout = !showing ? '' : holeCard ? 'card' : 'bar';
+    if (layout !== this.panelKey) { this.panelKey = layout; this.layoutAt = performance.now(); }
     if (this.cache.get('confirm') === html) return;
     this.cache.set('confirm', html);
     el.innerHTML = html;
@@ -988,7 +1004,7 @@ export class UI {
       ${sec('Moving around', ['Drag with one finger (or the mouse) to move the map. Pinch, the mouse wheel or + and − to zoom; arrow keys pan.', 'Tap a hole, a golfer or the clubhouse to open its panel.', 'The buttons on the right jump to the clubhouse, the active hole and, in a round of your own, your ball. The map button shows the whole property, with its landmarks.'])}
       ${sec('Playing a hole yourself', ['Open hole panels have Play it yourself. Tap where you want the ball to go: it flies toward that spot, up to the club\'s range.', 'Pick a club by distance: Driver about 250 yards, Iron 170, Wedge 80, Putter on the green.', 'Start the swing, then Strike as the marker crosses the centre line. Early pulls left, late pushes right.', 'Replay the tutorial any time from this menu.'])}
       ${sec('Your land', ['You start with the middle of the property. Buy land (in the Design tray) to build beyond it.', 'Landmarks out there (a lake, an orchard, a high meadow) make the holes beside them more scenic.'])}
-      ${sec('Building', ['Menu, then Design. Pick <b>New hole</b>, drag from the tee to the green (or tap each one, or tap <b>Suggest a hole</b>), then <b>Build</b>.', 'Drag any pin to move it, or pull a plus sign to bend the hole. To change a hole later, tap it with <b>Move</b> selected, or pick <b>Shape</b>.', 'To paint fairway, sand, water or trees: drag one finger. Two fingers move and zoom the map, and a two-finger tap takes back the last step.', 'Nothing is charged until you tap Build, and Undo gives the money back.', 'Building on a hole closes it. The bar at the top offers <b>Open it</b> when you are done.'])}
+      ${sec('Building', ['Menu, then Design. Pick <b>New hole</b>, tap where the tee goes, then the green (or tap <b>Suggest a hole</b>), then <b>Build</b>.', 'Tap a pin to pick it up, then drag it. Tap a plus sign to bend the hole. To change a hole later, tap it with <b>Move</b> selected, or pick <b>Shape</b>.', 'To paint fairway, sand, water or trees: pick one, tap <b>Paint</b>, then draw with one finger. Tap <b>Move</b> to go back to moving the map. Until Paint is on, one finger never changes the course.', 'Nothing is charged until you tap Build, and Undo gives the money back.', 'Building on a hole closes it. The bar at the top offers <b>Open it</b> when you are done.'])}
       ${sec('Time', ['Course tools pause the clock so you can design without hurry. <b>Resume</b> starts it again.', 'Decorating, placing buildings and repairing turf do not pause.', 'The button beside Pause changes speed: 1×, 3× or 8×.'])}
       ${sec('Keeping golfers happy', ['Keep each fee close to what Finances says guests think is fair.', 'Greens wear out around the cup. Tap a hole and use <b>Repair green</b>, or buy the Grounds crew.', 'Flowers, benches and buildings near tees and greens make holes more enjoyable.'])}
       ${sec('Guest requests', ['Now and then a golfer asks for something: a safer hole, a smoother green, somewhere to stop. Requests are in Goals, with Show me and a few days to do it.', 'Put it right in time and you are paid. Each one comes from something golfers really found on your course.'])}
@@ -1078,7 +1094,7 @@ export class UI {
     const box = this.$('toasts');
     box.appendChild(t);
     while (box.children.length > 1) box.firstChild!.remove();
-    window.setTimeout(() => UI.fadeOut(t), kind === 'bad' ? 6000 : 4500);
+    window.setTimeout(() => UI.fadeOut(t), kind === 'bad' ? 10000 : 8000);
     if (kind === 'bad' && /need|cash/i.test(text)) {
       const c = this.$('cash');
       c.classList.remove('flash');
@@ -1249,7 +1265,7 @@ export class UI {
     t.append(m, b);
     box.append(t);
     while (box.children.length > 1) box.firstChild!.remove();
-    window.setTimeout(() => UI.fadeOut(t), 7000);
+    window.setTimeout(() => UI.fadeOut(t), 10000);
   }
 
   markSaved() {
@@ -1319,7 +1335,7 @@ export class UI {
       const spd = this.$('spd') as HTMLButtonElement;
       const show = g.settings.open && !!g.world.clubhouse && !g.owner.active;
       if (spd.hidden === show) spd.hidden = !show;
-      const label = `${g.settings.speed}×`;
+      const label = g.settings.speed === 0.5 ? '½×' : `${g.settings.speed}×`;
       if (this.cache.get('spd') !== label) { this.cache.set('spd', label); spd.innerHTML = `${icon('fast')}<span>${label}</span>`; spd.title = 'Speed: tap to change'; }
     }
     this.$('speed').querySelectorAll('button').forEach((b) => b.classList.toggle('on', Number((b as HTMLElement).dataset.speed) === g.speedShown));
@@ -1373,6 +1389,10 @@ export class UI {
     this.$('tools').querySelectorAll('[data-cat]').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.cat === this.cat));
     const bbar = this.$('brushbar');
     bbar.style.display = this.editor.isPaint && !this.game.owner.active && (!this.mobile || this.tab === 'build') ? '' : 'none';
+    const pen = this.editor.pen;
+    document.body.classList.toggle('pen-on', pen);
+    document.body.classList.toggle('brush-tool', bbar.style.display !== 'none');
+    bbar.querySelectorAll('[data-pen]').forEach((b) => { const on = ((b as HTMLElement).dataset.pen === '1') === pen; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
     bbar.querySelectorAll('[data-brush]').forEach((b) => b.classList.toggle('on', Number((b as HTMLElement).dataset.brush) === this.editor.brush));
     this.$('side').querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.tab === this.tab));
     if (this.cache.get('tabstrip') !== this.tab) {
@@ -1471,7 +1491,7 @@ export class UI {
     } else {
       const info = TOOL_INFO[tool];
       html = `<span><b>${info.label}</b> · ${info.hint}</span>`;
-      if (PAINT_TOOLS.includes(tool)) html += `<span class="dim">${matchMedia('(pointer: coarse)').matches ? 'One finger paints. Two fingers move the map.' : 'Drag to paint. Right-drag or Space-drag moves the map.'} Nothing is charged until you tap Build.</span>`;
+      if (PAINT_TOOLS.includes(tool)) html += `<span class="dim">${matchMedia('(pointer: coarse)').matches ? 'Tap Paint, then draw with one finger.' : 'Drag to paint. Right-drag or Space-drag moves the map.'} Nothing is charged until you tap Build.</span>`;
     }
     const key = cls + html;
     if (this.cache.get('pill') !== key) {
@@ -1563,6 +1583,7 @@ export class UI {
     let key = '', title = '', text = '';
     if (this.tab === 'build' && tool !== 'inspect' && tool !== 'pan') {
       if (tool === 'decor') { const k = this.editor.decorKind; key = `decor:${k}`; title = ITEMS[k].label; text = `${ITEMS[k].hint} Costs ${fmtMoney(ITEMS[k].cost)}.${isBuilding(k) ? '' : ' Pretty things near tees and greens make golfers happier.'}`; }
+      else if (tool === 'build' || tool === 'bend') document.getElementById('tip')?.remove(); // the card says what to do; nothing may cover the pins
       else { key = `tool:${tool}`; title = TOOL_INFO[tool].label; text = TOOL_TIPS[tool] ?? TOOL_INFO[tool].hint; }
     } else if (this.tab !== 'none' && this.tab !== 'build' && TAB_TIPS[this.tab]) {
       // panel help sits inside the panel (see sideHtml), never over it
@@ -1570,7 +1591,7 @@ export class UI {
       const seen = (g.preferences.tipsSeen ??= []);
       if (!seen.includes(pk)) { seen.push(pk); g.dirtySave = true; this.panelTip = this.tab; this.cache.delete('side'); }
     }
-    if (!key) { if (this.tipKey && this.tab !== 'build') { document.getElementById('tip')?.remove(); this.tipKey = ''; } return; }
+    if (!key) { if (this.tipKey) { document.getElementById('tip')?.remove(); this.tipKey = ''; } return; }
     if (!key || key === this.tipKey) return;
     this.tipKey = key;
     const seen = (g.preferences.tipsSeen ??= []);
@@ -1584,10 +1605,8 @@ export class UI {
     tip.innerHTML = `<span class="tip-i" aria-hidden="true"></span><div><b>${escapeHtml(title)}</b><p>${escapeHtml(text)}</p></div><button aria-label="Got it">Got it</button>`;
     const close = () => { tip.classList.add('out'); window.setTimeout(() => tip.remove(), 300); };
     tip.querySelector('button')!.addEventListener('click', close);
-    // the first touch of the map says the hint was understood: get it out of the way
-    document.getElementById('view')!.addEventListener('pointerdown', () => window.setTimeout(close, 900), { once: true });
     document.getElementById('app')!.append(tip);
-    window.setTimeout(close, 9000);
+    window.setTimeout(close, 25000);
   }
   /** "Show me" on a guest request: go to the hole, panel or tray where it is put right. */
   showRequest(id: number) {
@@ -1663,7 +1682,7 @@ export class UI {
     document.getElementById('app')!.append(pop);
     this.confetti(card.kicker === 'Level up' || card.kicker === 'Amazing' ? 60 : 36);
     // everything steps aside on its own; a reward not collected here waits in Goals (with a badge)
-    window.setTimeout(close, card.collect ? 9000 : 6200);
+    window.setTimeout(close, card.collect ? 20000 : 12000);
   }
   /** A burst of paper confetti from the top of the screen. */
   confetti(n = 40) {

@@ -58,6 +58,8 @@ export interface BendUi {
   legs: number[];
   total: number;
   selected: number;
+  /** The pin picked up with a tap, ready to drag. */
+  held?: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number } | null;
   /** Where a bend can be pulled out of the route: the middle of each leg long enough for one. */
   mids: { i: number; at: Pt }[];
   drag: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; engaged: boolean; tip: Pt; tile: Pt; problem: string | null; attempt: Pt | null; touch: boolean; since: number } | null;
@@ -221,7 +223,7 @@ export class Renderer {
     const c = this.camFor(tx, ty, zoom, w);
     const dist = Math.hypot(c.x - this.cam.x, c.y - this.cam.y) * this.cam.zoom + Math.abs(Math.log(c.zoom / this.cam.zoom)) * 300;
     if (dist < 1) { this.camAnim = null; this.cam.x = c.x; this.cam.y = c.y; this.cam.zoom = c.zoom; return; }
-    this.camAnim = { tx, ty, zoom, from: { ...this.cam }, t0: performance.now(), dur: Math.min(520, 260 + dist * 0.25), w };
+    this.camAnim = { tx, ty, zoom, from: { ...this.cam }, t0: performance.now(), dur: Math.min(1100, 500 + dist * 0.4), w };
   }
   // ---------- construction feedback: short, quiet, never over the controls ----------
   private buildFx: { kind: 'settle' | 'rise' | 'pulse' | 'cost'; t0: number; dur: number; tiles?: number[]; key?: string; x?: number; y?: number; text?: string; good?: boolean }[] = [];
@@ -246,7 +248,7 @@ export class Renderer {
   /** Buildings and objects shrink a little when the map is zoomed far out, so they stay small against the trees and ground instead of dominating the view. */
   private farScale() {
     const z = this.cam.zoom;
-    return z >= Renderer.OVERVIEW_ZOOM ? 1 : 0.58 + 0.42 * Math.max(0, (z - Renderer.MIN_ZOOM) / (Renderer.OVERVIEW_ZOOM - Renderer.MIN_ZOOM));
+    return z >= Renderer.OVERVIEW_ZOOM ? 1 : 0.58 + 0.42 * Math.max(0, (z - 0.06) / (Renderer.OVERVIEW_ZOOM - 0.06));
   }
   private withRise(key: string, ax: number, ay: number, draw0: () => void) {
     const fs = this.farScale();
@@ -350,7 +352,7 @@ export class Renderer {
   // terrain resolution with a one-pixel anti-aliased edge. That gives crisp, smooth outlines and bands of
   // constant width (collars, lips, shorelines) instead of thresholded blur.
   private time = 0;
-  static readonly MIN_ZOOM = 0.06;
+  static readonly MIN_ZOOM = 0.012;
   /** Closer than this and the ground texture would look soft on a 3x screen. */
   static readonly MAX_ZOOM = 2.0;
   /** Milliseconds per frame the ground builder may spend on unbuilt chunks. */
@@ -3744,7 +3746,8 @@ export class Renderer {
     const order = [...pins].sort((a, b) => Number(a === held || (ui.selected >= 0 && a.kind === 'bend' && a.i === ui.selected)) - Number(b === held || (ui.selected >= 0 && b.kind === 'bend' && b.i === ui.selected)));
     for (const p of order) {
       const isHeld = p === held;
-      const selected = p.kind === 'bend' && p.i === ui.selected;
+      const ready = ui.held?.kind === p.kind && ui.held.i === p.i;
+      const selected = ready || (p.kind === 'bend' && p.i === ui.selected);
       const g = this.pinGeom(p.w);
       const r = isHeld ? 17 : selected ? 15 : g.r;
       const head = isHeld ? { x: g.head.x, y: g.head.y - 3 } : g.head;
@@ -3756,6 +3759,14 @@ export class Renderer {
       ctx.strokeStyle = warn ? '#7a1608' : '#3a2d0c';
       ctx.lineWidth = isHeld ? 2.5 : 2;
       ctx.beginPath(); ctx.moveTo(head.x, head.y + r); ctx.lineTo(g.base.x, g.base.y); ctx.stroke();
+      if (ready && !isHeld) { // four small arrows: this one can be dragged now
+        ctx.fillStyle = '#fff6d6'; ctx.strokeStyle = '#3a2d0c'; ctx.lineWidth = 1;
+        for (let q = 0; q < 4; q++) {
+          const a = (q * Math.PI) / 2, cx = Math.cos(a), sy = Math.sin(a), o = r + 8;
+          ctx.beginPath(); ctx.moveTo(head.x + cx * (o + 8), head.y + sy * (o + 8)); ctx.lineTo(head.x + cx * o - sy * 6, head.y + sy * o + cx * 6); ctx.lineTo(head.x + cx * o + sy * 6, head.y + sy * o - cx * 6); ctx.closePath(); ctx.fill(); ctx.stroke();
+        }
+        ctx.strokeStyle = '#3a2d0c'; ctx.lineWidth = 2;
+      }
       if (selected || isHeld) { ctx.fillStyle = warn ? '#ff5a40' : '#fff6d6'; ctx.beginPath(); ctx.arc(head.x, head.y, r + 4, 0, Math.PI * 2); ctx.fill(); }
       ctx.fillStyle = warn ? '#ff7a62' : p.kind === 'bend' ? '#ffe27a' : '#ffd24a';
       ctx.beginPath(); ctx.arc(head.x, head.y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();

@@ -115,7 +115,7 @@ export interface Landing { x: number; y: number; hole: number; bad: boolean; }
 /** What a free-building club always has in the bank. */
 export const SANDBOX_CASH = 5_000_000;
 export interface Cheer { kind: 'award' | 'ace' | 'level' | 'daily' | 'streak' | 'request'; title: string; sub: string; reward?: number; }
-export interface Preferences { sound: boolean; music: boolean; haptics: boolean; dailyReports: boolean; /** help tips already shown, by key */ tipsSeen?: string[]; }
+export interface Preferences { sound: boolean; music: boolean; haptics: boolean; dailyReports: boolean; /** help tips already shown, by key */ tipsSeen?: string[]; /** the slower clock has been set once */ calmPace?: boolean; }
 export class Game {
   experience: Experience = freshExperience();
   /** Level 1 walkthrough progress. New games start at step 0. */
