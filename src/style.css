@@ -47,6 +47,7 @@
   --sab: env(safe-area-inset-bottom, 0px);
   --hdr: 60px;
   --dock: 0px;
+  --bar: 0px;
   --side-w: 0px;
   --raise: linear-gradient(#f4f2ea, #dcd9cf);
   --raise-hi: linear-gradient(#fbfaf5, #e6e3d9);
@@ -274,7 +275,6 @@ body.menu-closing #nav { animation: sink 170ms var(--ease-in) forwards; pointer-
 
 /* brush size: one small raised button above the toolbox */
 #brushbar { position: absolute; z-index: 6; left: calc(10px + var(--sal)); bottom: calc(var(--dock) + 10px); display: flex; }
-body.has-proposal #brushbar { bottom: calc(var(--dock) + 92px); }
 #brushbar button { display: none; width: 52px; height: 52px; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 0; border: 1px solid var(--edge); border-radius: var(--r); background: var(--raise); box-shadow: inset 1px 1px 0 var(--bevel-hi), inset -1px -1px 0 var(--bevel-lo), 0 3px 8px rgba(0, 0, 0, .3); }
 #brushbar button.on { display: flex; }
 #brushbar button i { background: var(--title); border-radius: 50%; }
@@ -958,7 +958,6 @@ body.confirming-plan #tools { display: none; }
 body.confirming-plan #confirm, body.confirming-plan[data-tab="build"] #confirm { bottom: calc(8px + var(--sab)); left: calc(8px + var(--sal)); right: calc(8px + var(--sar)); border-radius: 16px; border-width: 4px; }
 body.confirming-plan #brushbar { display: none; }
 /* painting strokes waiting to be built: keep the tools but fold away the tab row */
-body.has-proposal:not(.confirming-plan) #tools .ph-mode { display: none; }
 /* the panel itself: tighter, and the tutorial supplies the instructions */
 #confirm { min-height: 52px; padding: 6px 8px 6px 12px; gap: 8px; }
 #confirm .cf-pars { margin-top: 2px; }
@@ -1153,25 +1152,11 @@ body.coaching #side .tabs { display: none; }
 #tools .ph-tools .tool.cant canvas, #tools .ph-tools .tool.cant > span { opacity: .45; }
 #tools .ph-tools .tool.poor em { color: #c0392b; }
 
-/* ---- portrait build tray: two rows of tools, so most of them show without scrolling ---- */
-@media (orientation: portrait) {
-  #tools .phonerow { display: grid; grid-template-columns: 50px minmax(0, 1fr) 62px; grid-template-rows: 1fr 1fr; gap: 6px; }
-  #tools .phonerow > .ph-undo { grid-column: 1; grid-row: 1 / span 2; width: auto; }
-  #tools .phonerow:has(.ph-redo:not([hidden])) > .ph-undo:not(.ph-redo) { grid-row: 1; }
-  #tools .phonerow > .ph-redo { grid-row: 2; }
-  #tools .phonerow > .ph-tools { grid-column: 2; grid-row: 1 / span 2; display: grid; grid-auto-flow: column; grid-template-rows: repeat(2, auto); grid-auto-columns: 62px; gap: 6px; }
-  #tools[data-set="course"] .phonerow > .ph-decor, #tools[data-set="decor"] .phonerow > .ph-tools:not(.ph-decor), #tools[data-set="buildings"] .phonerow > .ph-tools:not(.ph-decor),
-  #tools[data-set="decor"] .phonerow > .ph-bld, #tools[data-set="buildings"] .phonerow > .ph-fun { display: none; }
-  #tools .phonerow > .tray-done { grid-column: 3; grid-row: 1 / span 2; min-width: 0; padding: 0 6px; }
-  #tools .ph-tools .tool { width: auto; min-height: 58px; white-space: normal; text-align: center; font-size: 10.5px; }
-  #tools .ph-tools .tool canvas { width: 44px; height: 28px; }
-}
 /* ---- help page ---- */
 .help h3 { margin: 12px 0 4px; font: 700 14px var(--font); }
 .help h3:first-child { margin-top: 0; }
 .help-list { margin: 0 0 4px; padding-left: 18px; }
 .help-list li { font-size: 13.5px; line-height: 1.4; margin-bottom: 4px; }
-@media (orientation: portrait) { #tools .phonerow > .ph-decor { grid-auto-columns: 76px; } }
 
 /* ---- the course map: a third map button opens it; tap or drag on it to jump anywhere ---- */
 #minimap { display: none; }
@@ -1532,7 +1517,7 @@ input:focus { border-color: var(--green); outline: 2px solid rgba(47, 133, 87, .
 .gh-aim .gh-pin { flex: 1.3; font-size: 13px; }
 .gh-aim button:disabled, .gh-shapes button:disabled, #owner-hud.round .owner-clubs button:disabled { opacity: .5; }
 .gh-meter { grid-column: 1; }
-.gh-meter .swing-rail { height: 16px; margin: 0 0 3px; border-radius: 8px; border: 0; background: linear-gradient(90deg, #cf6a4d 0, #e2ad58 22%, #e9d28a calc(50% - var(--win)), #57b173 calc(50% - var(--win) / 2), #2f8557 50%, #57b173 calc(50% + var(--win) / 2), #e9d28a calc(50% + var(--win)), #e2ad58 78%, #cf6a4d 100%); }
+.gh-meter .swing-rail { height: 16px; margin: 0 0 3px; border-radius: 8px; border: 0; background: linear-gradient(90deg, #cf6a4d 0, #e2ad58 22%, #e9d28a calc(50% - var(--panel)), #57b173 calc(50% - var(--panel) / 2), #2f8557 50%, #57b173 calc(50% + var(--panel) / 2), #e9d28a calc(50% + var(--panel)), #e2ad58 78%, #cf6a4d 100%); }
 .gh-meter #swingQuality { display: block; font: 700 12px var(--font); color: var(--ink-2); min-height: 15px; }
 .gh-hit { grid-column: 2; grid-row: 1 / span 2; min-width: 96px; align-self: stretch; font-size: 18px !important; border-radius: 14px !important; }
 .is-swinging .gh-hit { background: #b9442b !important; border-color: #8f2f1b !important; }
@@ -1622,3 +1607,93 @@ input:focus { border-color: var(--green); outline: 2px solid rgba(47, 133, 87, .
 @media (min-width: 700px) { #owner-hud.round { left: 50%; right: auto; width: 560px; transform: translateX(-50%); bottom: calc(14px + var(--sab)); } }
 @media (max-height: 520px) and (orientation: landscape) { #owner-hud.round { left: auto; right: calc(8px + var(--sar)); transform: none; width: 330px; top: calc(8px + var(--sat)); bottom: calc(8px + var(--sab)); max-height: none; } }
 #map-controls button#golfBtn:not([hidden]) { display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; padding: 0; border: 1px solid var(--title); border-radius: 12px; background: var(--title); color: #fff; cursor: pointer; }
+
+/* ================= Designing on a phone =================
+   One finger works, two fingers move the map. Every course tool is on screen at once, Undo, Redo and Done sit in the strip
+   above them, brush sizes float just above the tray, and unbuilt work adds one slim bar with its price. */
+#tools .ph-mode { display: flex; align-items: center; gap: 6px; padding: 0 8px; min-height: 48px; }
+#tools .ph-sets { display: flex; flex: 1; min-width: 0; align-self: flex-end; }
+#tools .ph-mode .ph-sets button { flex: none; min-width: 0; min-height: 42px; padding: 0 11px; }
+#tools .ph-mode .ph-undo { flex: none; width: 44px; min-width: 44px; height: 44px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: transparent; color: #f8f2e2; box-shadow: none; }
+#tools .ph-mode .ph-undo:active { background: rgba(255, 255, 255, .16); }
+#tools .ph-mode .ph-undo:disabled { opacity: .32; }
+#tools .ph-mode .tray-done { flex: none; min-width: 58px; min-height: 36px; height: 36px; padding: 0 12px; border: 0; border-radius: 18px; background: #f8f2e2; color: var(--title); font: 700 14px var(--font); white-space: nowrap; box-shadow: none; position: relative; }
+#tools .ph-mode .tray-done::after { content: ''; position: absolute; inset: -6px 0; }
+#tools .phonerow { display: block; padding: 7px 6px 7px; }
+#tools .phonerow .ph-tools { mask-image: none; gap: 5px; }
+#tools[data-set="course"] .ph-course { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); overflow: visible; padding: 0; }
+#tools .ph-course .tool { width: auto; min-width: 0; min-height: 54px; padding: 3px 0; gap: 2px; font-size: 11px; letter-spacing: -.01em; }
+#tools .ph-course .tool canvas { width: 38px; height: 25px; }
+#tools .ph-course .tool .ic { width: 24px; height: 24px; margin: 1px 0 0; }
+#tools .ph-course .club-tile { height: 25px; font-size: 24px; }
+#tools .ph-course .landtile em { display: none; }
+#tools .ph-decor { scroll-snap-type: x proximity; }
+#tools .ph-decor .tool { scroll-snap-align: start; min-height: 113px; }
+@media (max-width: 374px) {
+  #tools .ph-mode .ph-sets button { padding: 0 7px; font-size: 13px; }
+  #tools .ph-mode { gap: 2px; padding: 0 4px; }
+  #tools .ph-course .tool { font-size: 10px; }
+  #tools .phonerow { padding: 6px 4px; }
+  #tools .phonerow .ph-tools { gap: 3px; }
+}
+/* brush sizes: all four at once */
+#brushbar { left: calc(8px + var(--sal)); bottom: calc(var(--dock) + 8px); gap: 2px; padding: 3px; border-radius: 26px; background: rgba(255, 252, 243, .96); border: 1px solid rgba(28, 69, 50, .28); box-shadow: var(--shadow-win); }
+#brushbar button { display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 50%; background: transparent; box-shadow: none; }
+#brushbar button.on { display: grid; background: var(--title); }
+#brushbar button i { background: var(--ink); }
+#brushbar button.on i { background: #f8f2e2; }
+body.has-proposal #brushbar { bottom: calc(var(--dock) + var(--bar, 60px) + 8px); }
+/* unbuilt work: one bar above the tray */
+body[data-tab="build"]:not(.confirming-plan) #confirm { padding: 7px 8px 7px 14px; }
+#confirm .btn { min-height: 44px; }
+.cf-rate { display: inline-flex; align-items: baseline; gap: 4px; font: 600 12.5px var(--font); color: var(--ink-2); white-space: nowrap; }
+.cf-rate + .cf-rate { margin-left: 8px; }
+.cf-rate b { font: 700 16px var(--display) !important; }
+.cf-rate i { font-style: normal; font-weight: 700; }
+.cf-rate.up i { color: var(--good); } .cf-rate.down i { color: var(--bad); }
+/* the hole in hand */
+#confirm.hole-card { flex-direction: column; align-items: stretch; gap: 7px; padding: 10px 12px 12px !important; }
+#confirm .cf-head { display: flex; align-items: center; gap: 10px; min-height: 40px; }
+#confirm .cf-head .cf-text b { font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#confirm .cf-head .cf-rate { flex-direction: column; align-items: center; gap: 0; font-size: 11px; line-height: 1.15; position: relative; }
+#confirm .cf-head .cf-rate b { font-size: 21px !important; }
+#confirm .cf-head .cf-rate i { position: absolute; left: 100%; bottom: 3px; font-size: 11px; margin-left: 1px; }
+#confirm .cf-head .cf-rate:has(i) { margin-right: 16px; }
+#confirm .cf-x { flex: none; width: 44px; height: 44px; margin: -4px -8px -4px 0; border: 0; border-radius: 50%; background: transparent; color: var(--ink-2); font-size: 17px; }
+#confirm .cf-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+#confirm .cf-group { display: flex; align-items: center; gap: 4px; }
+#confirm .cf-group > b { font: 600 12px var(--font); color: var(--ink-2); margin-right: 3px; }
+#confirm .cf-group .mini { min-width: 40px; min-height: 44px; padding: 0; display: grid; place-items: center; }
+#confirm .cf-shapes { width: 100%; }
+#confirm .cf-shapes .mini { flex: 1; }
+#confirm .cf-shapes .mini:last-child { flex: 1.7; font-size: 13px; white-space: nowrap; }
+#confirm .cf-shapes svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+#confirm .cf-group .mini.on { background: var(--title); border-color: var(--title); color: #f8f2e2; }
+#confirm .fw { display: block; height: 22px; border-radius: 5px; background: #6fb04a; border: 1px solid rgba(20, 50, 24, .35); }
+#confirm .cf-ic { width: 48px; padding: 0; display: grid; place-items: center; }
+#confirm .cf-ic .ic { width: 22px; height: 22px; }
+#confirm .cf-ic:disabled { opacity: .35; }
+#confirm #cfIdea:last-child { flex: 1; font-size: 15px; }
+#confirm .cf-acts .primary { flex: 1; padding: 0 8px; white-space: nowrap; min-height: 48px; font-size: 16px; }
+@media (max-width: 374px) { #confirm .cf-row { gap: 6px; } #confirm .cf-group .mini { min-width: 38px; } #confirm .cf-group[aria-label="Fairway width"] > b { display: none; } #confirm .cf-shapes .mini { min-width: 34px; } #confirm .cf-shapes .mini:last-child { font-size: 12px; } }
+@media (orientation: landscape) and (max-height: 600px) {
+  #tools[data-set="course"] .ph-course { grid-template-columns: repeat(13, minmax(0, 1fr)); }
+  #tools .ph-decor .tool { min-height: 58px; }
+  #confirm.hole-card { left: auto !important; right: calc(8px + var(--sar)) !important; width: 330px !important; max-height: calc(100dvh - 16px); }
+  #confirm .cf-hint { display: none; }
+}
+
+body[data-tab="build"]:not(.confirming-plan) #confirm { flex-wrap: wrap; }
+body[data-tab="build"]:not(.confirming-plan) #confirm > .cf-sub.bad { flex-basis: 100%; }
+/* messages never sit where a finger is working */
+body[data-tab="build"] #toasts { top: calc(var(--hdr) + var(--coach-h, 0px) + 10px); bottom: auto; left: calc(8px + var(--sal)); right: calc(8px + var(--sar)); pointer-events: none; }
+body[data-tab="build"] .toast { pointer-events: none; padding: 6px 12px; font-size: 13.5px; }
+body[data-tab="build"] .toast button { pointer-events: auto; }
+body[data-tab="build"] #tip { pointer-events: none; }
+body[data-tab="build"] #tip button { pointer-events: auto; }
+@media (orientation: landscape) and (max-height: 600px) {
+  #confirm .cf-group[aria-label="Fairway width"] > b { display: none; }
+  body[data-tab="build"]:not(.confirming-plan) #confirm { max-width: none; }
+}
+body.map-touched[data-tab="build"] #toasts { opacity: 0; transition: opacity .12s; }
+body.map-touched[data-tab="build"] .toast button { pointer-events: none; }

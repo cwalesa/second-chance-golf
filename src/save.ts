@@ -187,6 +187,7 @@ export function deserialize(text: string): LoadedSave | null {
     for (const h of world.holes) {
       if (!Number.isInteger(h.id) || h.id < 1 || h.id > 255 || seen.has(h.id) || typeof h.name !== 'string' || ![3, 4, 5].includes(h.par)) return null;
       seen.add(h.id);
+      if (h.fw !== undefined && !(Number.isFinite(h.fw) && h.fw >= 1 && h.fw <= 5)) delete h.fw;
       for (const p of [h.tee, h.cup, h.bend, ...(Array.isArray(h.bends) ? h.bends : [])]) if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x >= base.w || p.y >= base.h) return null;
     }
     computeZones(world);

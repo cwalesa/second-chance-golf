@@ -18,6 +18,8 @@ export interface Hole {
   bend: Pt; // first routing point (the midpoint for a straight hole); kept in step with `bends` so older code and saves still work
   /** Optional turning points between tee and cup, in playing order. Absent on older saves: derived from `bend`. */
   bends?: Pt[];
+  /** Half the fairway's width in tiles when it is not the standard one. */
+  fw?: number;
   open: boolean;
   par: number;
   fixedGreenAt: number; // total sim time a worn green was repaired, -1 if never
@@ -426,6 +428,13 @@ export interface Validation {
  * carry the shortest route needs, and where it got stuck.
  */
 export function playableRoute(world: World, h: Hole, maxWater: number): { reached: boolean; carry: number; carryAt: Pt | null; best: Pt } {
+  const r = routeSearch(world, h, maxWater, false);
+  // a river rarely runs square to the grid: before giving up, look for a carry in every direction a ball can fly
+  return r.reached ? r : routeSearch(world, h, maxWater, true);
+}
+/** The directions a carry may take besides the eight on the grid. */
+const CARRY_DIRS = Array.from({ length: 48 }, (_, k) => ({ x: Math.cos((k / 48) * Math.PI * 2), y: Math.sin((k / 48) * Math.PI * 2) }));
+function routeSearch(world: World, h: Hole, maxWater: number, anyAngle: boolean): { reached: boolean; carry: number; carryAt: Pt | null; best: Pt } {
   const ok = (x: number, y: number) => {
     if (!inBounds(world, x, y)) return false;
     const t = world.terrain[idx(world, x, y)];
@@ -488,6 +497,25 @@ export function playableRoute(world: World, h: Hole, maxWater: number): { reache
           }
         }
       }
+    if (anyAngle) for (const d of CARRY_DIRS) {
+      // from wide ground near a bank, over the water in a straight line, to the first wide ground beyond it
+      let wet = 0, sand = 0, dry = 0, at: Pt | null = null;
+      for (let k = 1; k <= maxWater + 8; k++) {
+        const x = Math.round(p.x + d.x * k), y = Math.round(p.y + d.y * k);
+        if (!inBounds(world, x, y)) break;
+        const t = world.terrain[idx(world, x, y)];
+        if (t === T.WATER) { wet++; at ??= { x, y }; } else if (t === T.BUNKER) sand++;
+        else {
+          if (wet && wide(x, y)) {
+            const i = idx(world, x, y);
+            if (!from.has(i)) { from.set(i, { prev: pi, gap: wet, at }); q.push({ x, y }); }
+            break;
+          }
+          if (!ok(x, y) || ++dry > 5) break;
+        }
+        if (wet > maxWater || sand > 12) break;
+      }
+    }
   }
   let carry = 0;
   let carryAt: Pt | null = null;

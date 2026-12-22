@@ -12,7 +12,8 @@ module.exports = async ({ browser, base, freshCourse, touch, ok, coachText }) =>
     const world = (x, y) => g(([x, y]) => { const p = window.scg.renderer.toScreen(x, y); const b = document.getElementById('view').getBoundingClientRect(); return { x: p.x + b.left, y: p.y + b.top }; }, [x, y]);
     const ringed = () => g(() => document.querySelector('.coach-target')?.getAttribute('data-owner') || document.querySelector('.coach-target')?.getAttribute('data-club') || document.querySelector('.coach-target')?.getAttribute('data-tool') || null);
     await page.waitForTimeout(1200);
-    const first = await coachText(page);
+    let first = await coachText(page);
+    for (let i = 0; !first && i < 40; i++) { await page.waitForTimeout(100); first = await coachText(page); } // a busy machine starts the page slowly
     ok(`${kind}: a new course starts on its opening par 4`, await g(() => { const h = window.scg.game.world.holes[0]; return !!window.scg.game.world.clubhouse && h && h.par === 4 && h.open; }));
     ok(`${kind}: the coach names the hole, its par and the goal`, /par 4/.test(first || '') && /as few shots/.test(first || ''), first);
     ok(`${kind}: Skip tutorial is offered`, !!(await center('#coach [data-coach="exit"]')));

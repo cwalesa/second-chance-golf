@@ -14,7 +14,7 @@ import { clubDims, Pt, T, World, center, hash2, holePath, inBounds, parcelCols, 
 import { landOf, clubLot, landmarksOf } from './wilderness';
 import { ITEMS, ItemKind } from './items';
 import type { Painter } from './art/buildings';
-import { ToolId } from './editing';
+import type { EditPlan, TileEdit, ToolId } from './editing';
 import { Palette, REGIONS, RGB } from './progression';
 import { chunky, INK_RGB } from './art/ink';
 import { SHAPES, curveAt } from './owner';
@@ -58,10 +58,10 @@ export interface BendUi {
   legs: number[];
   total: number;
   selected: number;
-  /** 'bends': an existing hole, only its bends move. 'all': a new hole, its tee and green move too. */
-  movable: 'bends' | 'all';
-  drag: { kind: 'tee' | 'cup' | 'bend'; i: number; engaged: boolean; tip: Pt; tile: Pt; problem: string | null; attempt: Pt | null; touch: boolean; since: number } | null;
-  settle: { kind: 'tee' | 'cup' | 'bend'; i: number; from: Pt; to: Pt; t0: number; dur: number } | null;
+  /** Where a bend can be pulled out of the route: the middle of each leg long enough for one. */
+  mids: { i: number; at: Pt }[];
+  drag: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; engaged: boolean; tip: Pt; tile: Pt; problem: string | null; attempt: Pt | null; touch: boolean; since: number } | null;
+  settle: { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number; from: Pt; to: Pt; t0: number; dur: number } | null;
 }
 
 export interface Overlay {
@@ -85,8 +85,12 @@ export interface Overlay {
   club: { x: number; y: number; problem: string | null; flip?: boolean } | null;
   /** Where the tutorial suggests putting a tee and a green. */
   hint: { tee?: Pt; cup?: Pt; club?: Pt; /** tutorial marks: a ring of radius r tiles around a spot, with a short label */ marks?: { at: Pt; r: number; text: string }[] } | null;
-  /** A finger resting on the map, waiting to become a paint stroke: screen position and when it landed (ms). */
-  hold: { x: number; y: number; t0: number; ms?: number } | null;
+  /** Everything waiting for Build. The ground is drawn as if it were already built. */
+  plan: EditPlan | null;
+  /** The brush in use, as a ring on the ground: centre and radius in tiles. */
+  ring: { x: number; y: number; r: number } | null;
+  /** Where a finger is covering the map: a magnified view of it is shown beside the finger. */
+  loupe: Pt | null;
   /** A building about to be placed or sold: its top-left tile and whether it can stand there. */
   bGhost: { x: number; y: number; k: string; ok: boolean; sell: boolean; move?: number } | null;
   /** While placing a hole: the areas around other holes' tees and greens where a new tee or green cannot go. */
@@ -1013,7 +1017,7 @@ export class Renderer {
 
   // Zoomed far out, individual surfaces are too small to read: one flat-colour tile map stands in for the
   // detailed ground, and trees and props are skipped. It is one pixel per tile, rebuilt when the world changes.
-  private static readonly OVERVIEW_ZOOM = 0.3;
+  static readonly OVERVIEW_ZOOM = 0.3;
   private ovCv = document.createElement('canvas');
   private ovBig = document.createElement('canvas');
   private static readonly OV_SCALE = 6;
@@ -1714,7 +1718,62 @@ export class Renderer {
   }
 
   // ---------- frame ----------
+  private shown: { w: World; plan: EditPlan; at: number; tiles: Map<number, TileEdit>; edge: Pt[][] } | null = null;
+  /** Whether the selected hole could open, judged on the real ground before the preview is laid over it. */
+  private selValid: ReturnType<Game['validate']> | null = null;
+  /** Take up the newest plan. Relaying ground costs real time, so while a finger is dragging it is refreshed a few times a second. */
+  private syncPreview(w: World, plan: EditPlan | null) {
+    const was = this.shown && this.shown.w === w ? this.shown : null;
+    const now = performance.now();
+    if (plan === (was?.plan ?? null) || (plan && was && now - was.at < 70)) return;
+    const tiles = new Map<number, TileEdit>();
+    if (plan) for (const e of plan.tiles) tiles.set(e.i, e);
+    const view = (m: Map<number, TileEdit> | undefined, i: number) => m?.get(i)?.after ?? { t: w.terrain[i], tr: w.tree[i], c: w.cond[i] };
+    for (const i of new Set([...(was?.tiles.keys() ?? []), ...tiles.keys()])) {
+      const a = view(was?.tiles, i), b = view(tiles, i);
+      if (a.t !== b.t || a.tr !== b.tr || Math.abs(a.c - b.c) > 0.01) w.dirty.add(i);
+    }
+    if (!plan) { this.shown = null; this.ovVersion = -1; return; }
+    // walk round the changed ground (kept on the right hand), corner to corner
+    const next = new Map<number, number[]>();
+    const W = w.w + 1, add = (ax: number, ay: number, bx: number, by: number) => { const k = ay * W + ax; const l = next.get(k); if (l) l.push(by * W + bx); else next.set(k, [by * W + bx]); };
+    for (const i of tiles.keys()) {
+      const x = i % w.w, y = (i - x) / w.w;
+      if (!tiles.has(i - w.w)) add(x, y, x + 1, y);
+      if (!tiles.has(i + 1)) add(x + 1, y, x + 1, y + 1);
+      if (!tiles.has(i + w.w)) add(x + 1, y + 1, x, y + 1);
+      if (!tiles.has(i - 1)) add(x, y + 1, x, y);
+    }
+    const edge: Pt[][] = [];
+    for (const [start, outs] of next) while (outs.length) {
+      const loop: Pt[] = [];
+      let at = start;
+      do { loop.push({ x: at % W, y: Math.floor(at / W) }); const l = next.get(at)!; at = l.pop()!; } while (at !== start && next.get(at)?.length);
+      // halfway points of the steps, so a staircase reads as the slanted edge it will become
+      edge.push(loop.map((p, k) => { const q = loop[(k + 1) % loop.length]; return { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }; }));
+    }
+    this.shown = { w, plan, at: now, tiles, edge };
+  }
+  /** Draw a frame. Unbuilt work is laid into the world only while the frame is drawn, and always taken out again. */
   render(game: Game, ov: Overlay, time: number, alpha = 1) {
+    const w = game.world;
+    this.syncPreview(w, ov.plan);
+    const sel = w.holes.find((h) => h.id === game.selectedHole);
+    this.selValid = sel && !sel.open ? game.validate(sel.id) : null;
+    const s = this.shown;
+    if (!s) { this.renderFrame(game, ov, time, alpha); return; }
+    const real: [number, number, number, number][] = [];
+    for (const [i, e] of s.tiles) { real.push([i, w.terrain[i], w.tree[i], w.cond[i]]); w.terrain[i] = e.after.t; w.tree[i] = e.after.tr; w.cond[i] = e.after.c; }
+    const holes = w.holes;
+    const { newHole, hole } = s.plan;
+    if (newHole && !holes.some((h) => h.id === newHole.id)) w.holes = [...holes, newHole];
+    else if (hole) w.holes = holes.map((h) => (h.id === hole.id ? { ...h, tee: hole.after.tee, cup: hole.after.cup, bend: hole.after.bend, bends: hole.after.bends, par: hole.after.par } : h));
+    try { this.renderFrame(game, ov, time, alpha); } finally {
+      w.holes = holes;
+      for (const [i, t, tr, c] of real) { w.terrain[i] = t; w.tree[i] = tr; w.cond[i] = c; }
+    }
+  }
+  private renderFrame(game: Game, ov: Overlay, time: number, alpha: number) {
     const w = game.world;
     this.time = time;
     this.stepCamera(performance.now());
@@ -1934,6 +1993,7 @@ export class Renderer {
 
     if (this.lighting) this.drawLight(game, x0, y0, x1, y1);
     this.drawStudio(game);
+    if (ov.loupe) this.drawLoupe(ov.loupe);
   }
 
   /** Options from the player's graphics settings (see setGraphics). */
@@ -3365,7 +3425,7 @@ export class Renderer {
   }
 
   /** Yardage chips along a route: one per leg when it turns, plus par and the total length at the green. */
-  private drawYardage(route: Pt[], par: number, ghost = false) {
+  private drawYardage(route: Pt[], par: number, ghost = false, raise = 4) {
     const ctx = this.ctx;
     const yd = (a: Pt, b: Pt) => Math.round(Math.hypot(b.x - a.x, b.y - a.y) * CFG.grid.yardsPerTile);
     const chip = (text: string, wx: number, wy: number, lift: number) => {
@@ -3389,12 +3449,12 @@ export class Renderer {
     const cup = route[route.length - 1];
     const dev = (p: Pt) => Math.abs((cup.x - tee.x) * (tee.y - p.y) - (tee.x - p.x) * (cup.y - tee.y)) / (Math.hypot(cup.x - tee.x, cup.y - tee.y) || 1);
     const turns = route.length > 2 && route.slice(1, -1).some((p) => dev(p) > 1.5);
-    if (turns) for (let k = 0; k + 1 < route.length; k++) chip(`${yd(route[k], route[k + 1])} y`, (route[k].x + route[k + 1].x) / 2, (route[k].y + route[k + 1].y) / 2, 4);
+    if (turns) for (let k = 0; k + 1 < route.length; k++) chip(`${yd(route[k], route[k + 1])} y`, (route[k].x + route[k + 1].x) / 2, (route[k].y + route[k + 1].y) / 2, raise);
     let total = 0;
     for (let k = 0; k + 1 < route.length; k++) total += Math.hypot(route[k + 1].x - route[k].x, route[k + 1].y - route[k].y);
     // a straight hole wears its total at the middle; one with turns wears it above the green so it never sits on a leg chip
     if (turns) chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, cup.x, cup.y, ghost ? Math.max(this.ts * 1.9, 34) + 34 : 36);
-    else chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, (tee.x + cup.x) / 2, (tee.y + cup.y) / 2, 4);
+    else chip(`Par ${par} · ${Math.round(total * CFG.grid.yardsPerTile)} y`, (tee.x + cup.x) / 2, (tee.y + cup.y) / 2, raise);
   }
 
   private drawOverlay(game: Game, ov: Overlay, time: number) {
@@ -3421,8 +3481,28 @@ export class Renderer {
       ctx.setLineDash([]);
       ctx.restore();
     }
-    for(const i of ov.hoverTiles)tile(i);
-    for(const i of ov.staged)tile(i,true);
+    const far = this.cam.zoom < Renderer.OVERVIEW_ZOOM;
+    if (this.shown) {
+      // the ground already shows the change; a fine outline marks what is not built yet
+      if (far) for (const i of this.shown.tiles.keys()) tile(i, true);
+      ctx.beginPath();
+      for (const loop of this.shown.edge) {
+        const p = loop.map((q) => this.toScreen(q.x, q.y)), n = p.length;
+        const mid = (k: number) => ({ x: (p[k % n].x + p[(k + 1) % n].x) / 2, y: (p[k % n].y + p[(k + 1) % n].y) / 2 });
+        const m0 = mid(n - 1);
+        ctx.moveTo(m0.x, m0.y);
+        for (let k = 0; k < n; k++) { const m = mid(k); ctx.quadraticCurveTo(p[k].x, p[k].y, m.x, m.y); }
+      }
+      ctx.strokeStyle = ov.tooExpensive ? 'rgba(236,90,64,.95)' : 'rgba(255,232,160,.9)';
+      ctx.lineWidth = 1.5; ctx.lineCap = 'round'; ctx.stroke(); ctx.lineCap = 'butt';
+      for (const i of ov.blocked) tile(i);
+    } else if (!ov.ring) for(const i of ov.hoverTiles)tile(i);
+    if (ov.ring) {
+      const p = this.toScreen(ov.ring.x, ov.ring.y), R = ov.ring.r * ts * Math.SQRT2;
+      ctx.beginPath(); ctx.ellipse(p.x, p.y, R * ISO_X, R * ISO_Y, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(18,40,28,.55)'; ctx.lineWidth = 4; ctx.stroke();
+      ctx.strokeStyle = ov.tooExpensive ? '#ff7a62' : '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    }
     if (ov.club) this.drawClubGhost(game, ov.club, time);
     if (ov.bGhost) {
       const gh = ov.bGhost, d = ITEMS[gh.k as ItemKind];
@@ -3436,17 +3516,6 @@ export class Renderer {
         ctx.stroke();
       }
       this.drawPlaced(gh.k, gh.x, gh.y, gh.ok ? 0.7 : 0.4);
-    }
-    if (ov.hold) {
-      // a ring that fills while the finger rests: when it closes, painting begins
-      const k = Math.min(1, (performance.now() - ov.hold.t0) / (ov.hold.ms ?? 320));
-      if (k > 0.12) {
-        ctx.lineWidth = 4;
-        ctx.strokeStyle = 'rgba(28,58,43,0.35)';
-        ctx.beginPath(); ctx.arc(ov.hold.x, ov.hold.y - 46, 17, 0, Math.PI * 2); ctx.stroke();
-        ctx.strokeStyle = k >= 1 ? '#c8952a' : '#f5edd8';
-        ctx.beginPath(); ctx.arc(ov.hold.x, ov.hold.y - 46, 17, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke();
-      }
     }
     if (ov.hint?.marks) {
       // tutorial highlights: a soft pulsing ring on the ground (the landing area, the green, the ball) with a label above it
@@ -3561,8 +3630,8 @@ export class Renderer {
       this.drawYardage(holePath(h), h.par);
       }
       if (!h.open) {
-        const v = game.validate(h.id);
-        if (v.breakAt) {
+        const v = this.selValid;
+        if (v?.breakAt && !this.shown) {
           const s = this.toScreen(v.breakAt.x + 0.5, v.breakAt.y + 0.5);
           const pulse = 1 + 0.15 * Math.sin(time * 5);
           ctx.strokeStyle = '#ff5a40';
@@ -3580,6 +3649,23 @@ export class Renderer {
     }
     if (ov.bendUi) this.drawBendUi(ov.bendUi);
     else this.drawGhost(ov, h);
+  }
+
+  /** The ground under a fingertip, magnified, above the finger (or beside it near the top edge). */
+  private drawLoupe(at: Pt) {
+    const R = 46, zoom = 1.35, ctx = this.ctx;
+    let x = at.x, y = at.y - 104;
+    if (y - R < this.insets.t + 4) { y = Math.max(this.insets.t + R + 4, at.y - 20); x = at.x + (at.x > this.cw / 2 ? -104 : 104); }
+    x = Math.max(R + 6, Math.min(this.cw - R - 6, x));
+    const src = R / zoom, d = this.dpr;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.fillStyle = '#4f8a3f'; ctx.fill(); ctx.clip();
+    ctx.drawImage(this.canvas, (at.x - src) * d, (at.y - src) * d, src * 2 * d, src * 2 * d, x - R, y - R, R * 2, R * 2);
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(18,40,28,.5)'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.strokeStyle = '#fffaf0'; ctx.lineWidth = 3; ctx.stroke();
   }
 
   /** A route pin on screen: where its round head and its tip are. Hit-testing uses this same shape, so what is drawn is what can be grabbed. */
@@ -3621,6 +3707,16 @@ export class Renderer {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.lineCap = 'butt';
+    // pull a plus sign to bend the hole there
+    if (!ui.drag?.engaged || ui.drag.kind === 'mid') for (const m of ui.mids) {
+      const s = this.toScreen(m.at.x, m.at.y);
+      const on = ui.drag?.kind === 'mid' && ui.drag.i === m.i;
+      ctx.beginPath(); ctx.arc(s.x, s.y, on ? 15 : 12, 0, Math.PI * 2);
+      ctx.fillStyle = on ? '#fff' : 'rgba(255,250,232,.94)'; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = '#3a2d0c'; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(s.x - 5, s.y); ctx.lineTo(s.x + 5, s.y); ctx.moveTo(s.x, s.y - 5); ctx.lineTo(s.x, s.y + 5);
+      ctx.lineWidth = 2.4; ctx.stroke();
+    }
     // the tile the handle will land on; red, with the neighbours' legs, when the hole is not allowed there
     if (d && held) {
       const t = d.problem && d.attempt ? d.attempt : d.tile;
@@ -3643,15 +3739,14 @@ export class Renderer {
         ctx.setLineDash([]);
       }
     }
-    this.drawYardage(pins.map((p) => center(p.tile)), ui.par, true);
+    this.drawYardage(pins.map((p) => center(p.tile)), ui.par, true, ui.mids.length ? 28 : 4);
     // pins: the selected and the held one last, so nothing hides them
     const order = [...pins].sort((a, b) => Number(a === held || (ui.selected >= 0 && a.kind === 'bend' && a.i === ui.selected)) - Number(b === held || (ui.selected >= 0 && b.kind === 'bend' && b.i === ui.selected)));
     for (const p of order) {
       const isHeld = p === held;
       const selected = p.kind === 'bend' && p.i === ui.selected;
-      const fixed = ui.movable === 'bends' && p.kind !== 'bend';
       const g = this.pinGeom(p.w);
-      const r = fixed ? 9 : isHeld ? 17 : selected ? 15 : g.r;
+      const r = isHeld ? 17 : selected ? 15 : g.r;
       const head = isHeld ? { x: g.head.x, y: g.head.y - 3 } : g.head;
       const warn = isHeld && bad;
       if (isHeld || selected) {
@@ -3662,10 +3757,10 @@ export class Renderer {
       ctx.lineWidth = isHeld ? 2.5 : 2;
       ctx.beginPath(); ctx.moveTo(head.x, head.y + r); ctx.lineTo(g.base.x, g.base.y); ctx.stroke();
       if (selected || isHeld) { ctx.fillStyle = warn ? '#ff5a40' : '#fff6d6'; ctx.beginPath(); ctx.arc(head.x, head.y, r + 4, 0, Math.PI * 2); ctx.fill(); }
-      ctx.fillStyle = warn ? '#ff7a62' : fixed ? '#d8d0b0' : p.kind === 'bend' ? '#ffe27a' : '#ffd24a';
+      ctx.fillStyle = warn ? '#ff7a62' : p.kind === 'bend' ? '#ffe27a' : '#ffd24a';
       ctx.beginPath(); ctx.arc(head.x, head.y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       ctx.fillStyle = warn ? '#3a0a04' : '#2a2110';
-      ctx.font = `800 ${fixed ? 10 : 12}px system-ui, sans-serif`;
+      ctx.font = '800 12px system-ui, sans-serif';
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(p.label, head.x, head.y + 0.5);
       ctx.textAlign = 'left';

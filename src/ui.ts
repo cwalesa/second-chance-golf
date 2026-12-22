@@ -28,7 +28,7 @@ import { CFG } from './config';
 import { Game, fmtMoney } from './game';
 import { TUTORIAL_STEPS } from './tutorial';
 import { Editor, terrainLabel } from './input';
-import { BRUSH_RADII, PAINT_TOOLS, TOOL_INFO, ToolId, planPaint, planStraighten } from './editing';
+import { BRUSH_RADII, FAIRWAY_HALF, PAINT_TOOLS, ShapeId, TOOL_INFO, ToolId, planPaint, planStraighten } from './editing';
 import { EVENTS, EventId } from './events';
 import { Hole, MAX_BENDS, PAR_YARDS, holeBends, holeCondition, holeYards, idx } from './terrain';
 import { BANDS, CLUB_LEVELS, REGIONS } from './progression';
@@ -42,16 +42,17 @@ type Tab = 'journey' | 'build' | 'course' | 'guests' | 'money' | 'events' | 'clu
 const SIDE_TABS: Tab[] = ['build', 'course', 'guests', 'money', 'club', 'events', 'journey'];
 /** Plain help for each tool, the first time it is picked. */
 const TOOL_TIPS: Partial<Record<string, string>> = {
-  build: 'Tap where the tee goes, then where the green goes. Pick par 3, 4 or 5, add bends with + Bend, and drag any marker to adjust (on touch, press and hold it first). Nothing is built until you tap Build.',
-  fairway: 'Hold a finger on the map, then drag to paint fairway. Golfers aim for it. Every hole needs fairway from tee to green.',
-  green: 'Hold and drag to grow or reshape a green. Bigger greens are easier to hit.',
-  bunker: 'Hold and drag to dig sand. Bunkers beside greens and fairways make holes more interesting, but keep a clear way to the green.',
-  water: 'Hold and drag to dig ponds and streams. Water is a hazard; golfers can play over it but cannot walk through it.',
-  path: 'Hold and drag to lay a cart path. Golfers walk faster on paths, and a path over water becomes a bridge.',
-  treeAdd: 'Hold and drag to plant trees. Trees frame holes and punish wild shots.',
-  treeDel: 'Hold and drag to clear trees out of the way of a hole.',
-  rough: 'Hold and drag to turn anything back into rough grass.',
-  repair: 'Hold and drag over worn fairway, green or tee to reseed it. Holes stay open and time keeps running while you repair.',
+  build: 'Drag from the tee to the green, or tap each one. Then drag any pin, or pull a plus sign to bend the hole.',
+  bend: 'Drag the tee, green or a bend. Pull a plus sign to add a bend. Two fingers move the map.',
+  fairway: 'One finger paints, two fingers move the map. Golfers aim for the fairway.',
+  green: 'Paint to grow or reshape a green. Bigger greens are easier to hit.',
+  bunker: 'Paint sand beside greens and landing areas. Keep a clear way to the green.',
+  water: 'Paint ponds and streams. Golfers can play over water but cannot walk through it.',
+  path: 'Paint a path. Golfers walk faster on it, and over water it becomes a bridge.',
+  treeAdd: 'Paint trees to frame a hole and punish wild shots.',
+  treeDel: 'Paint over trees to clear them.',
+  rough: 'Paint anything back into rough grass.',
+  repair: 'Paint over worn grass to reseed it. Holes stay open while you repair.',
 };
 /** What each panel is for, the first time it opens. */
 const TAB_TIPS: Partial<Record<string, string>> = {
@@ -140,22 +141,21 @@ export class UI {
     const cat = (id: ToolCat, label: string) => `<button class="cat" data-cat="${id}">${label}</button>`;
     this.$('tools').innerHTML = `
       <div class="trayrow catrow">${mk('inspect', 'Select', 'mini')}${mk('pan', 'Pan', 'mini')}<div class="cats" role="group" aria-label="Tool groups">${cat('terrain', 'Terrain')}${cat('nature', 'Nature')}${cat('holes', 'Holes')}</div></div>
-      <div class="ph-mode" role="tablist" aria-label="Building or decorating"><button data-trayset="course" class="on">Course</button><button data-trayset="decor">Decorate</button><button data-trayset="buildings">Buildings</button></div>
-      <div class="phonerow"><button class="ph-undo" data-undo="1" aria-label="Undo">${icon('undo')}</button><button class="ph-undo ph-redo" data-redo="1" aria-label="Redo" hidden>${icon('redo')}</button><div class="ph-tools">${mk('pan', 'Move map', 'hand')}${mk('build', 'New hole')}${mk('fairway')}${mk('green')}${mk('bunker')}${mk('water')}${mk('path', 'Path')}${mk('treeAdd', 'Tree')}${mk('treeDel', 'Clear')}${mk('rough')}${mk('repair', 'Repair')}<button class="tool landtile" data-tool="land" aria-label="Buy land"><span class="club-tile" aria-hidden="true">${svg('pan')}</span><span>Buy land</span><em id="landPrice"></em></button></div><div class="ph-tools ph-decor ph-bld"><button class="tool" data-moveclub="1" aria-label="Move or turn the clubhouse"><span class="club-tile" aria-hidden="true">${pic('club')}</span><span>Clubhouse</span><em>Move · turn</em></button>${BUILDING_KINDS.map((k) => `<button class="tool" data-decor="${k}" aria-label="${ITEMS[k].label}"><canvas class="decor-thumb" data-decorthumb="${k}" width="96" height="72"></canvas><span>${ITEMS[k].label}</span><em>$${ITEMS[k].cost.toLocaleString('en-US')}</em></button>`).join('')}</div><div class="ph-tools ph-decor ph-fun">${ITEM_KINDS.filter((k) => !isBuilding(k)).map((k) => `<button class="tool" data-decor="${k}" aria-label="${ITEMS[k].label}"><canvas class="decor-thumb" data-decorthumb="${k}" width="96" height="72"></canvas><span>${ITEMS[k].label}</span><em>$${ITEMS[k].cost}</em></button>`).join('')}</div><button class="tray-done" data-done="1">Done</button></div>
+      <div class="ph-mode"><div class="ph-sets" role="tablist" aria-label="Building or decorating"><button data-trayset="course" class="on">Course</button><button data-trayset="decor">Decor</button><button data-trayset="buildings">Buildings</button></div><button class="ph-undo" data-undo="1" aria-label="Undo">${icon('undo')}</button><button class="ph-undo ph-redo" data-redo="1" aria-label="Redo">${icon('redo')}</button><button class="tray-done" data-done="1">Done</button></div>
+      <div class="phonerow"><div class="ph-tools ph-course">${mk('pan', 'Move', 'hand')}${mk('build', 'New hole')}${mk('bend', 'Shape')}${mk('fairway')}${mk('green')}${mk('bunker')}${mk('water')}${mk('rough')}${mk('path', 'Path')}${mk('treeAdd', 'Trees')}${mk('treeDel', 'Clear')}${mk('repair', 'Repair')}<button class="tool landtile" data-tool="land" aria-label="Buy land"><span class="club-tile" aria-hidden="true">${svg('land')}</span><span>Land</span><em id="landPrice"></em></button></div><div class="ph-tools ph-decor ph-bld"><button class="tool" data-moveclub="1" aria-label="Move or turn the clubhouse"><span class="club-tile" aria-hidden="true">${pic('club')}</span><span>Clubhouse</span><em>Move · turn</em></button>${BUILDING_KINDS.map((k) => `<button class="tool" data-decor="${k}" aria-label="${ITEMS[k].label}"><canvas class="decor-thumb" data-decorthumb="${k}" width="96" height="72"></canvas><span>${ITEMS[k].label}</span><em>$${ITEMS[k].cost.toLocaleString('en-US')}</em></button>`).join('')}</div><div class="ph-tools ph-decor ph-fun">${ITEM_KINDS.filter((k) => !isBuilding(k)).map((k) => `<button class="tool" data-decor="${k}" aria-label="${ITEMS[k].label}"><canvas class="decor-thumb" data-decorthumb="${k}" width="96" height="72"></canvas><span>${ITEMS[k].label}</span><em>$${ITEMS[k].cost}</em></button>`).join('')}</div></div>
       <div class="trayrow toolrow" data-tools="terrain">${mk('fairway')}${mk('green')}${mk('rough')}${mk('path', 'Path')}${mk('bunker')}${mk('water')}</div>
       <div class="trayrow toolrow" data-tools="nature">${mk('treeAdd', 'Plant tree')}${mk('treeDel', 'Clear tree')}${mk('repair', 'Repair')}</div>
       <div class="trayrow toolrow" data-tools="holes">${mk('tee', 'Move tee')}${mk('cup', 'Move cup')}${mk('bend', 'Dogleg')}${mk('build', 'New hole')}</div>`;
-    const brushNames = ['Small', 'Medium', 'Large'];
+    const brushNames = ['Small', 'Medium', 'Large', 'Extra large'];
     const bb = document.createElement('div');
     bb.id = 'brushbar';
     bb.setAttribute('role', 'group');
     bb.setAttribute('aria-label', 'Brush size');
-    bb.innerHTML = BRUSH_RADII.map((_, i) => `<button data-brush="${i}" title="${brushNames[i]} brush" aria-label="${brushNames[i]} brush"><i style="width:${8 + i * 7}px;height:${8 + i * 7}px"></i><span>${'SML'[i]}</span><em>Brush</em></button>`).join('');
+    bb.innerHTML = BRUSH_RADII.map((_, i) => `<button data-brush="${i}" title="${brushNames[i]} brush" aria-label="${brushNames[i]} brush"><i style="width:${7 + i * 6}px;height:${7 + i * 6}px"></i></button>`).join('');
     document.getElementById('app')!.append(bb);
     bb.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest('button');
-      // Phones show one brush button that cycles through the sizes, so it covers as little of the map as possible.
-      if (b?.dataset.brush) { this.editor.setBrush(this.mobile ? (this.editor.brush + 1) % BRUSH_RADII.length : Number(b.dataset.brush)); this.refresh(true); }
+      if (b?.dataset.brush) { this.editor.setBrush(Number(b.dataset.brush)); this.refresh(true); }
     });
     this.$('tools').querySelectorAll<HTMLCanvasElement>('canvas[data-thumbnail]').forEach(c => paintToolTile(c,c.dataset.thumbnail as ToolId));
     {
@@ -187,7 +187,7 @@ export class UI {
       }
       if (b.dataset.tool) {
         this.editor.setTool(b.dataset.tool as ToolId);
-        if (b.dataset.tool === 'pan') this.toast('Hand tool: drag to move the map. Nothing is painted until you pick a tool again.', 'info');
+        if (b.dataset.tool === 'pan' && this.game.world.holes.length) this.toast('Drag to move the map. Tap a hole to shape it.', 'info');
       }
       else if (b.dataset.cat) {
         const order: ToolCat[] = ['terrain', 'nature', 'holes'];
@@ -621,7 +621,8 @@ export class UI {
         // sizes, not positions: panels slide in, and a rect taken mid-animation would be wrong
         const el = (id: string) => document.getElementById(id) as HTMLElement;
         const sideOpen = this.tab !== 'none' && this.tab !== 'build';
-        return { l: nav.right + 10, r: sideOpen ? el('side').offsetWidth + 16 : 12,
+        const card = this.barH && el('confirm').classList.contains('hole-card') ? el('confirm').offsetWidth + 16 : 0;
+        return { l: nav.right + 10, r: sideOpen ? el('side').offsetWidth + 16 : Math.max(12, card),
           t: r('top').bottom - this.appRect.top + 10, b: this.tab === 'build' ? el('tools').offsetHeight + 16 : 12 };
       }
       const sheet = this.tab !== 'none' && this.tab !== 'build' ? r('side').height : this.tab === 'build' ? r('tools').height : 0;
@@ -706,59 +707,75 @@ export class UI {
     const bendTool = shaping && this.editor.tool === 'bend';
     const placing = !p && !bendTool && this.editor.isPlacement && !this.game.owner.active && (!this.mobile || this.tab === 'build' || this.tab === 'none');
     const hn = this.game.selectedHole;
-    const hint = this.editor.tool === 'tee' ? `Tap where hole ${hn}'s new tee goes` : this.editor.tool === 'cup' ? `Tap where hole ${hn}'s new green goes` : this.editor.tool === 'bend' ? `Tap a new turning point for hole ${hn}` : this.editor.buildStarted ? 'Now tap where the green goes' : 'Tap where the new tee goes';
+    const hint = this.editor.tool === 'tee' ? `Tap where hole ${hn}'s new tee goes` : this.editor.tool === 'cup' ? `Tap where hole ${hn}'s new green goes` : this.editor.tool === 'bend' ? `Tap a new turning point for hole ${hn}` : this.editor.buildStarted ? 'Drag or tap to place the green' : 'Drag from the tee to the green, or tap each one';
     const building = this.editor.tool === 'build';
     const nh = p?.newHole;
     const ui = this.editor.overlay.bendUi;
     const bends = this.editor.shapingBends;
     const sel = this.editor.selBend;
-    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-    const bendBtns = shaping
-      ? `<button class="mini wide" id="cfBend" ${bends.length >= MAX_BENDS ? 'disabled' : ''}>+ Bend</button>${sel >= 0 && sel < bends.length ? `<button class="mini wide warn" id="cfRemove">Remove bend ${sel + 1}</button>` : ''}${bends.length && !(sel >= 0 && sel < bends.length) ? '<button class="mini wide" id="cfStraight">Straight</button>' : ''}`
-      : '';
-    const endBtns = building && nh && this.editor.buildStarted
-      ? `<button class="mini wide ${this.editor.moveEnd === 'tee' ? 'on' : ''}" id="cfMoveTee">Move tee</button><button class="mini wide ${this.editor.moveEnd === 'cup' ? 'on' : ''}" id="cfMoveCup">Move green</button>`
-      : '';
-    const parBar = (building && (nh || placing)) || bendBtns
-      ? `<span class="cf-pars" role="group" aria-label="${building ? 'Par and bends' : 'Bends'}">${building && (nh || placing) ? `<b>Par</b>${[3, 4, 5].map((n) => `<button class="mini ${n === this.editor.newPar ? 'on' : ''}" data-par="${n}">${n}</button>`).join('')}` : ''}${bendBtns}${endBtns}</span>`
-      : '';
-    // live numbers for the route being shaped: the same total the finished hole reports, each leg, and what Build would charge
+    const ed = this.editor;
+    const holeCard = (building || shaping) && (!!p || bendTool || placing);
     const legs = ui && ui.legs.length > 1 ? ` (${ui.legs.join(' + ')})` : '';
-    const route = ui ? `${ui.total} yd${legs} · par ${ui.par} · ` : nh ? `${holeYards(nh)} yd · par ${nh.par} · ` : '';
     const problem = ui?.drag?.problem;
-    const dragHint = shaping && !problem && !(sel >= 0 && sel < bends.length) ? `<span class="cf-hint">${bends.length ? (coarse ? 'Press and hold a bend, then drag it.' : 'Drag a bend to shape the hole.') : 'Add a bend, then drag it where the turn should be.'}${this.editor.tool === 'bend' ? ' Tap empty ground to add one.' : ''}</span>` : '';
-    const badLine = problem ? `<span class="cf-sub bad">${escapeHtml(problem)}</span>` : this.editor.moveEnd ? `<span class="cf-sub">Tap where the ${this.editor.moveEnd === 'tee' ? 'tee' : 'green'} should go. Stay out of the red rings.</span>` : '';
-    // every caution is shown in full, one under another: they wrap instead of being cut off
-    const noteLine = p?.notes?.length ? p.notes.map((n) => `<span class="cf-note">${escapeHtml(n)}</span>`).join('') : '';
-    const costText = p ? `<span class="cf-cost">${fmtMoney(p.cost)}</span>` : '<span class="dim">No change yet</span>';
-    const html = p || bendTool ? `<span class="cf-text"><b>${escapeHtml(p ? p.label : `Shape hole ${hn}`)}</b><span class="cf-sub">${route}${bendTool ? '' : `${what} · `}${costText}${short > 0 ? ` · need ${fmtMoney(short)} more` : ''}</span>${badLine}${dragHint}${noteLine}${parBar}</span><button class="btn" id="${p ? 'cfNo' : 'cfStop'}" ${p ? '' : 'aria-label="Stop shaping"'}>Cancel</button><button class="btn primary" id="cfOk" ${!p || short > 0 ? 'disabled' : ''}>Build</button>`
-      : placing ? `<span class="cf-text"><b>${TOOL_INFO[this.editor.tool].label}</b><span class="cf-sub">${hint}. Nothing is built until you confirm.</span>${parBar}</span><button class="btn" id="cfStop">Cancel</button>` : '';
+    const verdict = p ? ed.verdict() : [];
+    const broken = verdict.find((v) => v.problem);
+    const noteLine = broken ? `<span class="cf-sub bad">${holeCard ? '' : `Hole ${broken.id}: `}${escapeHtml(broken.problem!.split(/(?<=[.:]) /)[0].replace(/:$/, '.'))}</span>` : p?.notes?.length ? p.notes.map((n) => `<span class="cf-note">${escapeHtml(n)}</span>`).join('') : '';
+    // what the work does to each hole's rating
+    const shown = [...verdict].sort((a, b) => Math.abs(b.after - (b.before ?? b.after)) - Math.abs(a.after - (a.before ?? a.after))).slice(0, 1);
+    const rate = shown.map((v) => { const d = v.before === null ? 0 : v.after - v.before; return `<span class="cf-rate ${d > 0 ? 'up' : d < 0 ? 'down' : ''}" title="Hole rating out of 100">${holeCard ? 'Rating' : `Hole ${v.id}`} <b>${v.after}</b>${d ? ` <i>${d > 0 ? '▲' : '▼'}${Math.abs(d)}</i>` : ''}</span>`; }).join('');
+    const canBuild = !!p && short <= 0;
+    const steps = `<button class="btn cf-ic" id="cfUndo" aria-label="Undo" ${ed.canUndo && (p || ed.buildStarted) ? '' : 'disabled'}>${icon('undo')}</button><button class="btn cf-ic" id="cfRedo" aria-label="Redo" ${ed.canRedo && (p || shaping || building) ? '' : 'disabled'}>${icon('redo')}</button>`;
+    const buildBtn = `<button class="btn primary" id="cfOk" ${canBuild ? '' : 'disabled'}>${p ? `Build · ${p.cost ? fmtMoney(p.cost) : 'Free'}` : 'Build'}</button>`;
+    let html = '';
+    if (holeCard) {
+      const id = nh?.id ?? hn, name = nh?.name ?? this.game.world.holes.find((h) => h.id === hn)?.name ?? '';
+      const title = building && !nh ? 'New hole' : `${id}. ${name}`;
+      const facts = ui ? `Par ${ui.par} · ${ui.total} yd${legs}` : `${hint}.`;
+      const pars = `<span class="cf-group" role="group" aria-label="Par"><b>Par</b>${[3, 4, 5].map((n) => `<button class="mini ${n === ed.par ? 'on' : ''}" data-par="${n}" aria-pressed="${n === ed.par}">${n}</button>`).join('')}</span>`;
+      const w = ed.width;
+      const widths = `<span class="cf-group" role="group" aria-label="Fairway width"><b>Fairway</b>${([['narrow', 6], ['normal', 11], ['wide', 17]] as const).map(([k, px]) => `<button class="mini ${FAIRWAY_HALF[k] === w ? 'on' : ''}" data-width="${k}" aria-label="${k === 'normal' ? 'standard' : k} fairway" aria-pressed="${FAIRWAY_HALF[k] === w}"><i class="fw" style="width:${px}px"></i></button>`).join('')}</span>`;
+      const now = shaping ? ed.shape : null;
+      const sh = (k: ShapeId, label: string, d: string) => `<button class="mini wide ${k === now ? 'on' : ''}" data-shape="${k}" aria-label="${label}" aria-pressed="${k === now}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg></button>`;
+      const shapes = shaping
+        ? `<span class="cf-group cf-shapes" role="group" aria-label="Shape"><b>Shape</b>${sh('straight', 'Straight', 'M12 21V4')}${sh('left', 'Dogleg left', 'M17 21V12L7 4')}${sh('right', 'Dogleg right', 'M7 21V12L17 4')}${sh('s', 'S-bend', 'M9 21L8 15L16 9L15 3')}${sel >= 0 && sel < bends.length ? `<button class="mini wide warn" id="cfRemove" aria-label="Remove bend">Remove</button>` : `<button class="mini wide" id="cfBend" ${bends.length >= MAX_BENDS ? 'disabled' : ''}>+ Bend</button>`}</span>`
+        : '';
+      const status = problem ? `<span class="cf-sub bad">${escapeHtml(problem)}</span>` : short > 0 ? `<span class="cf-sub bad">You need ${fmtMoney(short)} more.</span>` : noteLine;
+      const tip = !problem && !noteLine && verdict[0]?.tip ? `<span class="cf-hint">${escapeHtml(verdict[0].tip)}</span>` : '';
+      const idea = building ? nh ? `<button class="btn cf-ic" id="cfIdea" aria-label="Another idea">${icon('dice')}</button>` : '<button class="btn" id="cfIdea">Suggest a hole</button>' : '';
+      html = `<div class="cf-head"><span class="cf-text"><b>${escapeHtml(title)}</b><span class="cf-sub">${facts}</span></span>${rate}<button class="cf-x" id="${p ? 'cfNo' : 'cfStop'}" aria-label="${p ? 'Cancel' : 'Stop'}">✕</button></div>${status}${tip}<div class="cf-row">${pars}${widths}</div>${shapes ? `<div class="cf-row">${shapes}</div>` : ''}<div class="cf-row cf-acts">${shaping || ed.buildStarted ? steps : ''}${idea}${nh || !building ? buildBtn : ''}</div>`;
+    } else if (p) {
+      html = `<span class="cf-text"><b>${escapeHtml(p.label.includes(' + ') ? 'Unbuilt work' : p.label)}</b><span class="cf-sub ${short > 0 ? 'bad' : ''}">${short > 0 ? `Need ${fmtMoney(short)} more` : what}${rate ? ` · ${rate}` : ''}</span></span><button class="btn" id="cfNo">Cancel</button>${buildBtn}${broken ? noteLine : ''}`;
+    } else if (placing) html = `<span class="cf-text"><b>${TOOL_INFO[ed.tool].label}</b><span class="cf-sub">${hint}. Nothing is built until you confirm.</span></span><button class="btn" id="cfStop">Cancel</button>`;
     // while a hole is being placed or shaped the toolbox steps aside, so the one panel at the bottom is all there is
     const showing = !!(p || placing || bendTool);
-    document.body.classList.toggle('confirming-plan', showing && !this.editor.bGhost);
+    document.body.classList.toggle('confirming-plan', showing && !this.editor.bGhost && (holeCard || placing || !this.editor.isPaint));
+    el.classList.toggle('hole-card', holeCard);
     if (this.cache.get('confirm') === html) return;
     this.cache.set('confirm', html);
     el.innerHTML = html;
     el.style.display = p || placing || bendTool ? 'flex' : 'none';
     // the map frames itself above the bar, which grows and shrinks with what is being shaped
     const barH = el.style.display === 'none' ? 0 : el.offsetHeight;
-    if (barH !== this.barH) { this.barH = barH; this.onInsets(); }
+    if (barH !== this.barH) { this.barH = barH; document.documentElement.style.setProperty('--bar', `${barH}px`); this.onInsets(); }
     el.classList.toggle('placing', placing);
     document.body.classList.toggle('has-proposal', !!p || placing || bendTool);
     el.querySelectorAll<HTMLElement>('[data-par]').forEach((b) => { b.onclick = () => this.editor.setNewPar(Number(b.dataset.par)); });
-    const mt = el.querySelector<HTMLElement>('#cfMoveTee');
-    if (mt) mt.onclick = () => this.editor.startMoveEnd(this.editor.moveEnd === 'tee' ? null : 'tee');
-    const mc = el.querySelector<HTMLElement>('#cfMoveCup');
-    if (mc) mc.onclick = () => this.editor.startMoveEnd(this.editor.moveEnd === 'cup' ? null : 'cup');
+    el.querySelectorAll<HTMLElement>('[data-width]').forEach((b) => { b.onclick = () => this.editor.setWidth(FAIRWAY_HALF[b.dataset.width as keyof typeof FAIRWAY_HALF]); });
+    el.querySelectorAll<HTMLElement>('[data-shape]').forEach((b) => { b.onclick = () => this.editor.setShape(b.dataset.shape as ShapeId); });
+    const idb = el.querySelector<HTMLElement>('#cfIdea');
+    if (idb) idb.onclick = () => this.editor.suggest();
+    const un = el.querySelector<HTMLElement>('#cfUndo');
+    if (un) un.onclick = () => { this.editor.undo(); this.refresh(true); };
+    const re = el.querySelector<HTMLElement>('#cfRedo');
+    if (re) re.onclick = () => { this.editor.redo(); this.refresh(true); };
     const bendBtn = el.querySelector<HTMLElement>('#cfBend');
     if (bendBtn) bendBtn.onclick = () => this.editor.addBend();
     const removeBtn = el.querySelector<HTMLElement>('#cfRemove');
     if (removeBtn) removeBtn.onclick = () => this.editor.removeSelectedBend();
-    const straight = el.querySelector<HTMLElement>('#cfStraight');
-    if (straight) straight.onclick = () => this.editor.straighten();
     const stop = el.querySelector<HTMLElement>('#cfStop');
-    if (stop) stop.onclick = () => { this.editor.setTool('inspect'); this.refresh(true); };
-    if (p || bendTool) (this.$('cfOk') as HTMLElement).onclick = () => this.editor.confirm();
+    if (stop) stop.onclick = () => { if (this.editor.buildStarted) this.editor.discard(); this.editor.setTool('pan'); this.refresh(true); };
+    const okb = el.querySelector<HTMLElement>('#cfOk');
+    if (okb) okb.onclick = () => this.editor.confirm();
     if (p) (this.$('cfNo') as HTMLElement).onclick = () => this.editor.discard();
   }
 
@@ -971,7 +988,7 @@ export class UI {
       ${sec('Moving around', ['Drag with one finger (or the mouse) to move the map. Pinch, the mouse wheel or + and − to zoom; arrow keys pan.', 'Tap a hole, a golfer or the clubhouse to open its panel.', 'The buttons on the right jump to the clubhouse, the active hole and, in a round of your own, your ball. The map button shows the whole property, with its landmarks.'])}
       ${sec('Playing a hole yourself', ['Open hole panels have Play it yourself. Tap where you want the ball to go: it flies toward that spot, up to the club\'s range.', 'Pick a club by distance: Driver about 250 yards, Iron 170, Wedge 80, Putter on the green.', 'Start the swing, then Strike as the marker crosses the centre line. Early pulls left, late pushes right.', 'Replay the tutorial any time from this menu.'])}
       ${sec('Your land', ['You start with the middle of the property. Buy land (in the Design tray) to build beyond it.', 'Landmarks out there (a lake, an orchard, a high meadow) make the holes beside them more scenic.'])}
-      ${sec('Building', ['Menu, then Design. Pick <b>New hole</b>, tap where the tee goes, then where the green goes, then <b>Build</b>.', 'To paint fairway, sand, water or trees: press and hold, then drag. A quick tap paints one spot.', 'Nothing is charged until you tap Build, and Undo gives the money back.', 'Building on a hole closes it. The bar at the top offers <b>Open it</b> when you are done.'])}
+      ${sec('Building', ['Menu, then Design. Pick <b>New hole</b>, drag from the tee to the green (or tap each one, or tap <b>Suggest a hole</b>), then <b>Build</b>.', 'Drag any pin to move it, or pull a plus sign to bend the hole. To change a hole later, tap it with <b>Move</b> selected, or pick <b>Shape</b>.', 'To paint fairway, sand, water or trees: drag one finger. Two fingers move and zoom the map, and a two-finger tap takes back the last step.', 'Nothing is charged until you tap Build, and Undo gives the money back.', 'Building on a hole closes it. The bar at the top offers <b>Open it</b> when you are done.'])}
       ${sec('Time', ['Course tools pause the clock so you can design without hurry. <b>Resume</b> starts it again.', 'Decorating, placing buildings and repairing turf do not pause.', 'The button beside Pause changes speed: 1×, 3× or 8×.'])}
       ${sec('Keeping golfers happy', ['Keep each fee close to what Finances says guests think is fair.', 'Greens wear out around the cup. Tap a hole and use <b>Repair green</b>, or buy the Grounds crew.', 'Flowers, benches and buildings near tees and greens make holes more enjoyable.'])}
       ${sec('Guest requests', ['Now and then a golfer asks for something: a safer hole, a smoother green, somewhere to stop. Requests are in Goals, with Show me and a few days to do it.', 'Put it right in time and you are paid. Each one comes from something golfers really found on your course.'])}
@@ -1313,10 +1330,9 @@ export class UI {
     else if (this.editor.tool !== 'inspect' && this.editor.tool !== 'pan') this.traySet = 'course';
     this.$('tools').dataset.set = this.traySet;
     {
-      // Redo takes room in the tray only while there is something to redo; Undo greys out when there is nothing to take back.
       const redo = this.$('tools').querySelector<HTMLButtonElement>('.ph-redo')!, undo = this.$('tools').querySelector<HTMLButtonElement>('.ph-undo:not(.ph-redo)')!;
-      redo.hidden = !!this.editor.proposal || !g.redoStack.length;
-      undo.disabled = !this.editor.proposal && !g.undoStack.length;
+      redo.disabled = !this.editor.canRedo;
+      undo.disabled = !this.editor.canUndo;
     }
     {
       // land for sale: the tray tile shows the next parcel's price, and hides when everything is owned
@@ -1327,7 +1343,7 @@ export class UI {
     {
       const done = this.$('tools').querySelector<HTMLElement>('.tray-done');
       const n = this.closedHoles().waiting.length;
-      const label = n ? `Done · reopen ${n}` : 'Done';
+      const label = 'Done';
       if (done && done.textContent !== label) { done.textContent = label; done.setAttribute('aria-label', n ? `Finish and reopen ${n} affected hole${n === 1 ? '' : 's'}` : 'Done building'); }
     }
     {
@@ -1455,7 +1471,7 @@ export class UI {
     } else {
       const info = TOOL_INFO[tool];
       html = `<span><b>${info.label}</b> · ${info.hint}</span>`;
-      if (PAINT_TOOLS.includes(tool)) html += `<span class="dim">${matchMedia('(pointer: coarse)').matches ? 'Drag moves the map. Press and hold, then drag to paint. A tap paints one spot.' : 'Drag to paint. Right-drag or Space-drag moves the map.'} Nothing is charged until you tap Build.</span>`;
+      if (PAINT_TOOLS.includes(tool)) html += `<span class="dim">${matchMedia('(pointer: coarse)').matches ? 'One finger paints. Two fingers move the map.' : 'Drag to paint. Right-drag or Space-drag moves the map.'} Nothing is charged until you tap Build.</span>`;
     }
     const key = cls + html;
     if (this.cache.get('pill') !== key) {
@@ -1568,6 +1584,8 @@ export class UI {
     tip.innerHTML = `<span class="tip-i" aria-hidden="true"></span><div><b>${escapeHtml(title)}</b><p>${escapeHtml(text)}</p></div><button aria-label="Got it">Got it</button>`;
     const close = () => { tip.classList.add('out'); window.setTimeout(() => tip.remove(), 300); };
     tip.querySelector('button')!.addEventListener('click', close);
+    // the first touch of the map says the hint was understood: get it out of the way
+    document.getElementById('view')!.addEventListener('pointerdown', () => window.setTimeout(close, 900), { once: true });
     document.getElementById('app')!.append(tip);
     window.setTimeout(close, 9000);
   }

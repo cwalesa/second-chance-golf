@@ -33,15 +33,15 @@ export const setCostMultiplier = (m: number) => {
 };
 
 export const PAINT_TOOLS: ToolId[] = ['green', 'path', 'fairway', 'rough', 'bunker', 'water', 'treeAdd', 'treeDel', 'repair'];
-export const BRUSH_RADII = [0.5, 1.1, 2.1];
+export const BRUSH_RADII = [0.5, 1.1, 2.1, 3.2];
 
 export const TOOL_INFO: Record<ToolId, { label: string; hint: string }> = {
   decor: { label: 'Decorate', hint: 'Tap the rough to place it. Tap a placed item again to remove it and get your money back.' },
   green: { label: 'Green', hint: 'Expand or reshape a putting surface. Costs $24 per tile. Cannot overwrite tees or paths.' },
   path: { label: 'Cart path', hint: 'Lay a cart path for $8 per tile. Paint it across water to build a bridge. Golfers walk faster on paths. Paint rough over a path to remove it.' },
-  bend: { label: 'Dogleg', hint: 'Drag a bend to shape the hole (on touch, press and hold it first). Tap empty ground to add one. $40 per new or moved bend. Nothing is built until you tap Build.' },
+  bend: { label: 'Shape hole', hint: 'Drag the tee, the green or any bend. Pull a plus sign to add a bend. $40 per new or moved bend. Nothing is built until you tap Build.' },
   inspect: { label: 'Inspect', hint: 'Tap a hole, a golfer or a tile to see details.' },
-  pan: { label: 'Pan', hint: 'Drag to move the map. Scroll or pinch to zoom.' },
+  pan: { label: 'Move map', hint: 'Drag to move the map, pinch to zoom. Tap a hole to shape it.' },
   fairway: { label: 'Fairway', hint: 'Paint mown fairway. Replaces rough, sand and water.' },
   rough: { label: 'Rough', hint: 'Paint rough over fairway, sand or water.' },
   bunker: { label: 'Bunker', hint: 'Dig sand traps on rough or fairway.' },
@@ -51,7 +51,7 @@ export const TOOL_INFO: Record<ToolId, { label: string; hint: string }> = {
   repair: { label: 'Repair turf', hint: 'Reseed worn or overgrown ground. Greens cost double.' },
   tee: { label: 'Move tee', hint: 'Build the selected hole a new tee box.' },
   cup: { label: 'Move cup', hint: 'Cut a new green and cup for the selected hole.' },
-  build: { label: 'Build hole', hint: 'Tap a tee spot, then a green spot. A fairway corridor is laid between them.' },
+  build: { label: 'New hole', hint: 'Drag from the tee to the green, or tap each one. A fairway is laid between them.' },
   land: { label: 'Buy land', hint: 'Tap a parcel beyond your boundary to see what is there and what it costs.' },
 };
 
@@ -212,6 +212,10 @@ export function exclusionZones(world: World, kind: 'tee' | 'green', skip = 0): {
 const SOLID_NOT: number[] = [T.WATER, T.BUILDING, T.PATH, T.BRIDGE];
 const solidAt = (world: World, x: number, y: number) => inBounds(world, x, y) && !SOLID_NOT.includes(world.terrain[idx(world, x, y)]);
 
+/** Half the width of the fairway a hole is laid with, in tiles. */
+export const FAIRWAY_HALF = { narrow: 1.6, normal: 2.4, wide: 3.4 };
+export const fairwayHalf = (h: { fw?: number }) => h.fw ?? FAIRWAY_HALF.normal;
+
 /** Cautions about a route: length for the par, other routes it crosses, water it carries, and whether anyone can walk it. */
 function routeNotes(world: World, hole: Hole, route: Pt[]): string[] {
   const notes: string[] = [];
@@ -242,7 +246,8 @@ function routeNotes(world: World, hole: Hole, route: Pt[]): string[] {
  */
 function rerouteFairway(world: World, before: Hole, after: Hole, edits: Map<number, TileEdit>): number {
   const oldPath = holePath(before), newPath = holePath(after);
-  const others = world.holes.filter((o) => o.id !== before.id).map((o) => holePath(o));
+  const others = world.holes.filter((o) => o.id !== before.id).map((o) => ({ path: holePath(o), half: fairwayHalf(o) }));
+  const newHalf = fairwayHalf(after);
   const KEEP: number[] = [T.BUILDING, T.PATH, T.BRIDGE, T.WATER, T.BUNKER, T.GREEN, T.TEE];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const q of [...oldPath, ...newPath]) { x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); }
@@ -255,15 +260,15 @@ function rerouteFairway(world: World, before: Hole, after: Hole, edits: Map<numb
       const base = staged?.before ?? state(world, i);
       const cur = staged?.after ?? base;
       const cx = x + 0.5, cy = y + 0.5;
-      if (polyDist(cx, cy, newPath).d <= 2.4) {
+      if (polyDist(cx, cy, newPath).d <= newHalf) {
         if (KEEP.includes(cur.t) || (cur.t === T.FAIRWAY && !cur.tr)) continue;
         const c = ((base.tr ? CFG.costs.treeRemove : 0) + (base.t === T.FAIRWAY ? 0 : base.t === T.ROUGH ? CFG.costs.fairway : CFG.costs.fairwayFromHazard)) * COST_MULT;
         cost += c;
         edits.set(i, { i, before: base, after: { t: T.FAIRWAY, c: base.t === T.FAIRWAY ? base.c : CFG.turf.freshFairway, tr: 0 }, cost: c });
       } else if (cur.t === T.FAIRWAY) {
         // left behind: along the old route, or the apron of the old green
-        const wasOurs = polyDist(cx, cy, oldPath).d <= 2.7 || Math.hypot(cx - before.cup.x - 0.5, cy - before.cup.y - 0.5) <= 4.4;
-        if (!wasOurs || others.some((o) => polyDist(cx, cy, o).d <= 2.7)) continue;
+        const wasOurs = polyDist(cx, cy, oldPath).d <= fairwayHalf(before) + 0.3 || Math.hypot(cx - before.cup.x - 0.5, cy - before.cup.y - 0.5) <= 4.4;
+        if (!wasOurs || others.some((o) => polyDist(cx, cy, o.path).d <= o.half + 0.3)) continue;
         edits.set(i, { i, before: base, after: { t: T.ROUGH, c: CFG.turf.freshRough, tr: base.tr }, cost: 0 });
       }
     }
@@ -366,6 +371,8 @@ export interface NewHoleOpts {
   par?: number;
   /** Optional turning points, in playing order. */
   bends?: Pt[];
+  /** Half the fairway's width in tiles; absent means the standard width. */
+  fw?: number;
 }
 
 /**
@@ -386,6 +393,8 @@ export function planNewHole(world: World, id: number, tee: Pt, cup: Pt, opts: Ne
   if (cupHit) return `That green runs into hole ${cupHit.id}'s tee or green.`;
   const hole: Hole = { id, name: holeNameFor(id), tee, cup, bend: { x: 0, y: 0 }, open: false, par: 4, fixedGreenAt: -1, reopenedAt: -1, stats: newStats() };
   setRoute(hole, bends);
+  if (opts.fw && opts.fw !== FAIRWAY_HALF.normal) hole.fw = opts.fw;
+  const half = fairwayHalf(hole);
   hole.par = opts.par && [3, 4, 5].includes(opts.par) ? opts.par : parFor(holePathTiles(hole));
   const path = holePath(hole);
   const tiles = new Map<number, TileEdit>();
@@ -408,8 +417,8 @@ export function planNewHole(world: World, id: number, tee: Pt, cup: Pt, opts: Ne
   // only the box around the route needs a look
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const p of path) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
-  for (let y = Math.max(0, Math.floor(y0 - 3)); y <= Math.min(world.h - 1, Math.ceil(y1 + 3)); y++)
-    for (let x = Math.max(0, Math.floor(x0 - 3)); x <= Math.min(world.w - 1, Math.ceil(x1 + 3)); x++) if (polyDist(x + 0.5, y + 0.5, path).d <= 2.4) set(x, y, T.FAIRWAY, false);
+  for (let y = Math.max(0, Math.floor(y0 - 4)); y <= Math.min(world.h - 1, Math.ceil(y1 + 4)); y++)
+    for (let x = Math.max(0, Math.floor(x0 - 4)); x <= Math.min(world.w - 1, Math.ceil(x1 + 4)); x++) if (polyDist(x + 0.5, y + 0.5, path).d <= half) set(x, y, T.FAIRWAY, false);
   for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) set(tee.x + dx, tee.y + dy, T.TEE, true);
   for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) if (Math.hypot(dx, dy) <= 2.6) set(cup.x + dx, cup.y + dy, T.GREEN, true);
   const list = [...tiles.values()].filter((e) => e.before.t !== e.after.t || e.before.tr !== e.after.tr || Math.abs(e.before.c - e.after.c) > 0.01);
@@ -446,6 +455,8 @@ export function applyPlan(world: World, plan: EditPlan, dir: 'do' | 'undo') {
     if (src.bends) target.bends = src.bends.map((p) => ({ ...p }));
     else delete target.bends;
     target.par = src.par;
+    if (src.fw) target.fw = src.fw;
+    else delete target.fw;
     computeZones(world);
     // zones changed everywhere: let the renderer redraw hole overlays only; tiles unaffected
   }
@@ -583,7 +594,7 @@ export function suggestBend(world: World, tee: Pt, cup: Pt, bends: Pt[]): { bend
   return 'No open ground for a bend in the middle of this hole.';
 }
 
-const samePt = (a: Pt, b: Pt) => a.x === b.x && a.y === b.y;
+function samePt(a: Pt, b: Pt) { return a.x === b.x && a.y === b.y; }
 export const sameBends = (a: Pt[], b: Pt[]) => a.length === b.length && a.every((p, k) => samePt(p, b[k]));
 
 /**
@@ -602,4 +613,97 @@ export function planBends(w: World, h: Hole, bends: Pt[]): EditPlan | null {
   const edits = new Map<number, TileEdit>();
   const fairway = rerouteFairway(w, h, after, edits);
   return { tool: 'bend', label: `${label}, hole ${h.id}`, tiles: changedOnly(edits), hole: { id: h.id, before: cloneHole(h), after }, cost: Math.ceil(Math.ceil(40 * COST_MULT) * fresh + fairway), notes: routeNotes(w, after, route) };
+}
+
+/** What can change about a standing hole in one go. */
+export interface Reshape { tee?: Pt; cup?: Pt; bends?: Pt[]; fw?: number; par?: number }
+
+/**
+ * Reshape a standing hole: any mix of its tee, green, bends, fairway width and par, priced and built as one change.
+ * Each part costs what moving it alone costs, and the fairway is relaid once, along the final route. Null when nothing changes.
+ */
+export function planReshape(world: World, hole: Hole, to: Reshape): EditPlan | string | null {
+  const tee = to.tee ?? hole.tee, cup = to.cup ?? hole.cup, bends = to.bends ?? holeBends(hole);
+  const fw = to.fw ?? fairwayHalf(hole), par = to.par ?? hole.par;
+  const teeMoved = !samePt(tee, hole.tee), cupMoved = !samePt(cup, hole.cup), bendsMoved = !sameBends(bends, holeBends(hole));
+  const wider = fw !== fairwayHalf(hole);
+  if (!teeMoved && !cupMoved && !bendsMoved && !wider && par === hole.par) return null;
+  if (teeMoved || cupMoved) {
+    const why = (teeMoved ? endpointProblem(world, tee, 'tee', hole.id) : null) ?? (cupMoved ? endpointProblem(world, cup, 'green', hole.id) : null);
+    if (why) return why;
+    if (Math.hypot(cup.x - tee.x, cup.y - tee.y) < MIN_HOLE_TILES) return 'Tee and green are on top of each other. Put some distance between them.';
+  }
+  const after = cloneHole(hole);
+  after.tee = { ...tee };
+  after.cup = { ...cup };
+  setRoute(after, bends);
+  after.par = par;
+  if (fw === FAIRWAY_HALF.normal) delete after.fw; else after.fw = fw;
+
+  const edits = new Map<number, TileEdit>();
+  const now = (i: number) => edits.get(i)?.after ?? state(world, i);
+  const put = (i: number, a: TileState) => edits.set(i, { i, before: state(world, i), after: a, cost: 0 });
+  // the old box and green go back to grass first, so the new ones may overlap them
+  if (teeMoved) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    const x = hole.tee.x + dx, y = hole.tee.y + dy;
+    if (inBounds(world, x, y) && world.terrain[idx(world, x, y)] === T.TEE) put(idx(world, x, y), { t: T.ROUGH, c: CFG.turf.freshRough, tr: 0 });
+  }
+  if (cupMoved) for (let dy = -5; dy <= 5; dy++) for (let dx = -5; dx <= 5; dx++) {
+    const x = hole.cup.x + dx, y = hole.cup.y + dy;
+    if (!inBounds(world, x, y) || Math.hypot(dx, dy) > 4.2) continue;
+    const i = idx(world, x, y);
+    if (world.terrain[i] !== T.GREEN || world.holes.some((o) => o.id !== hole.id && Math.hypot(o.cup.x - x, o.cup.y - y) < Math.hypot(dx, dy))) continue;
+    put(i, { t: T.FAIRWAY, c: world.cond[i], tr: 0 });
+  }
+  if (cupMoved) for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
+    const x = cup.x + dx, y = cup.y + dy;
+    if (!inBounds(world, x, y) || Math.hypot(dx, dy) > 2.4 || !isOwned(world, x, y)) continue;
+    const i = idx(world, x, y);
+    if (SOLID_NOT.includes(now(i).t) || now(i).t === T.TEE) continue;
+    if (world.terrain[i] === T.GREEN) edits.delete(i);
+    else put(i, { t: T.GREEN, c: CFG.turf.freshGreen, tr: 0 });
+  }
+  const greenTiles = cupMoved ? changedOnly(edits).filter((e) => e.before.t === T.GREEN || e.after.t === T.GREEN).length : 0;
+  if (teeMoved) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    const x = tee.x + dx, y = tee.y + dy;
+    if (!solidAt(world, x, y) || !isOwned(world, x, y)) continue;
+    const i = idx(world, x, y);
+    if (now(i).t === T.GREEN || now(i).t === T.TEE) continue;
+    put(i, { t: T.TEE, c: CFG.turf.freshTee, tr: 0 });
+  }
+  const teeTiles = teeMoved ? changedOnly(edits).filter((e) => e.before.t === T.TEE || e.after.t === T.TEE).length : 0;
+  const routed = teeMoved || cupMoved || bendsMoved || wider;
+  const fairway = routed ? rerouteFairway(world, hole, after, edits) : 0;
+  const was = holeBends(hole);
+  const fresh = bends.filter((p) => !was.some((q) => samePt(p, q))).length;
+  const cost = Math.ceil(
+    (teeMoved ? (CFG.costs.moveTeeBase + CFG.costs.moveTeePerTile * teeTiles) * COST_MULT : 0)
+    + (cupMoved ? (CFG.costs.moveCupBase + CFG.costs.moveCupPerTile * greenTiles) * COST_MULT : 0)
+    + Math.ceil(40 * COST_MULT) * fresh + fairway - 1e-9);
+  const parts = [teeMoved, cupMoved, bendsMoved, wider].filter(Boolean).length;
+  const label = parts > 1 ? 'Reshape' : teeMoved ? 'Move tee,' : cupMoved ? 'Move green,' : bendsMoved ? (bends.length > was.length ? 'Add bend,' : bends.length < was.length ? 'Remove bend,' : 'Move bend,') : wider ? 'Fairway width,' : 'Change par,';
+  return { tool: 'bend', label: `${label} hole ${hole.id}`, tiles: changedOnly(edits), cost, hole: { id: hole.id, before: cloneHole(hole), after }, notes: routeNotes(world, after, holePath(after)) };
+}
+
+export type ShapeId = 'straight' | 'left' | 'right' | 's';
+/** The bends of a ready-made shape, as the golfer sees it from the tee. Tries gentler turns until one fits; null when none does. */
+export function shapeBends(world: World, tee: Pt, cup: Pt, shape: ShapeId): Pt[] | null {
+  if (shape === 'straight') return [];
+  const len = Math.hypot(cup.x - tee.x, cup.y - tee.y);
+  if (len < MIN_BEND_GAP * 3) return null;
+  const ux = (cup.x - tee.x) / len, uy = (cup.y - tee.y) / len;
+  const at = (along: number, left: number): Pt => ({ x: Math.round(tee.x + ux * len * along + uy * left), y: Math.round(tee.y + uy * len * along - ux * left) });
+  for (const k of [0.24, 0.18, 0.13, 0.09]) {
+    const off = Math.max(2, Math.min(9, len * k));
+    const bends = shape === 's' ? [at(0.34, off * 0.75), at(0.68, -off * 0.75)] : [at(0.56, shape === 'left' ? off : -off)];
+    if (bends.every((b, i) => !bendProblem(world, tee, cup, bends, i, b))) return bends;
+  }
+  return null;
+}
+
+/** The world as it would be with these plans built: its own arrays and holes, so reading it never touches the real one or its caches. */
+export function worldWith(world: World, plan: EditPlan): World {
+  const w: World = { ...world, terrain: Uint8Array.from(world.terrain), tree: Uint8Array.from(world.tree), cond: Float32Array.from(world.cond), zone: Uint8Array.from(world.zone), holes: world.holes.map(cloneHole), dirty: new Set() };
+  applyPlan(w, plan, 'do');
+  return w;
 }
