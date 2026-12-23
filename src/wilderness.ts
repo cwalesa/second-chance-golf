@@ -329,15 +329,50 @@ export function clubhouseProblem(world: World, c: Pt, flip = false): string | nu
   return null;
 }
 
-/** The best-looking legal spot: open meadow, a view of water, and room for holes around it. */
-export function suggestClubhouse(world: World): Pt | null {
+/** Fairway, green and tee tiles the entrance road would run over, leaving toward the low edge and toward the high one. */
+function roadHits(world: World, c: Pt, flip: boolean): { low: number; high: number } {
+  const along = flip ? world.h : world.w, pos = flip ? c.y : c.x, lane = flip ? c.x + 6 : c.y + 6;
+  const count = (a0: number, a1: number) => {
+    let n = 0;
+    for (let a = Math.max(0, a0); a <= Math.min(along - 1, a1); a++)
+      for (let l = lane; l <= lane + 1; l++) {
+        const x = flip ? l : a, y = flip ? a : l;
+        if (!inBounds(world, x, y)) continue;
+        const t = world.terrain[idx(world, x, y)];
+        if (t === T.FAIRWAY || t === T.GREEN || t === T.TEE) n++;
+      }
+    return n;
+  };
+  return { low: count(0, pos + 19), high: count(pos - 3, along - 1) };
+}
+/** Why a first clubhouse cannot go here: as clubhouseProblem, and clear of any holes built before it, its road included. */
+export function firstClubhouseProblem(world: World, c: Pt, flip = false): string | null {
+  const why = clubhouseProblem(world, c, flip);
+  if (why || !world.holes.length) return why;
+  const lot = clubLot(c, flip);
+  for (let y = lot.y0 - 1; y <= lot.y1 + 1; y++)
+    for (let x = lot.x0 - 1; x <= lot.x1 + 1; x++) {
+      if (!inBounds(world, x, y)) continue;
+      const t = world.terrain[idx(world, x, y)];
+      if (t === T.FAIRWAY || t === T.GREEN || t === T.TEE) return 'A hole is in the way. The clubhouse needs room for its lawn and car park.';
+    }
+  const road = roadHits(world, c, flip);
+  if (road.low && road.high) return 'The entrance road would cross a hole. Try another spot, or turn the clubhouse.';
+  return null;
+}
+
+/** The best-looking legal spot: open meadow, a view of water, and room for holes around it. Once there are holes, a short walk from the first tee. */
+export function suggestClubhouse(world: World, flip = false): Pt | null {
+  const tee = world.holes[0]?.tee;
   let best: Pt | null = null;
   let bestScore = -Infinity;
   for (let y = 3; y <= world.h - 10; y += 2)
     for (let x = 4; x <= world.w - 19; x += 2) {
       const c = { x, y };
-      if (clubhouseProblem(world, c)) continue;
-      const lot = clubLot(c);
+      const dm = clubDims(flip);
+      const walk = tee ? Math.hypot(x + dm.w / 2 - tee.x, y + dm.h / 2 - tee.y) : 0;
+      if (walk > 60 || firstClubhouseProblem(world, c, flip)) continue;
+      const lot = clubLot(c, flip);
       let trees = 0;
       for (let yy = lot.y0; yy <= lot.y1; yy++) for (let xx = lot.x0; xx <= lot.x1; xx++) if (world.tree[idx(world, xx, yy)] || world.terrain[idx(world, xx, yy)] === T.BUNKER) trees++;
       // a view of water: some within sight, but not right under the clubhouse
@@ -351,7 +386,7 @@ export function suggestClubhouse(world: World): Pt | null {
         }
       // Holes will fan out from the clubhouse, so sitting near the middle of the map gives the most room.
       const middle = Math.hypot(x + 3.5 - world.w * 0.45, y + 2.5 - world.h * 0.5);
-      const score = -trees - middle * 0.6 + nearWater - slopeAt(world, c) * 60;
+      const score = -trees - (tee ? Math.abs(walk - 14) * 3 : middle * 0.6) + nearWater - slopeAt(world, c, flip) * 60;
       if (score > bestScore) {
         bestScore = score;
         best = c;
@@ -412,7 +447,9 @@ export function placeClubhouse(world: World, c: Pt, flip = false): string | null
   const reach = flip ? 19 : 19;
   const low = wet(0, pos + reach < along ? pos + reach : along - 1);
   const high = wet(pos - 3, along - 1);
-  const goLow = low + pos * 0.02 <= high + (along - pos) * 0.02;
+  // and never over a hole that is already there, if the other way is clear
+  const holes = roadHits(world, c, flip);
+  const goLow = low + pos * 0.02 + holes.low * 100 <= high + (along - pos) * 0.02 + holes.high * 100;
   const a0 = goLow ? 0 : pos - 3;
   const a1 = goLow ? Math.min(along - 1, pos + reach) : along - 1;
   for (let a = a0; a <= a1; a++) for (let l = lane; l <= lane + 1; l++) set(flip ? l : a, flip ? a : l, T.PATH, 60);
@@ -496,7 +533,7 @@ export function suggestFirstHole(world: World): { tee: Pt; cup: Pt } | null {
   const blocked = (x: number, y: number) => {
     if (!inBounds(world, x, y)) return true;
     const t = world.terrain[idx(world, x, y)];
-    // the putting green and range lots stay clear, and so does any hole already there (the opening par 4) and land not owned
+    // the putting green and range lots stay clear, and so does any hole already there and land not owned
     return t === T.WATER || t === T.PATH || t === T.BUILDING || t === T.FAIRWAY || t === T.GREEN || t === T.TEE || t === T.BUNKER || world.zone[idx(world, x, y)] !== 0 || !isOwned(world, x, y) || lotKindAt(world, x, y) !== null;
   };
   let best: { tee: Pt; cup: Pt } | null = null;

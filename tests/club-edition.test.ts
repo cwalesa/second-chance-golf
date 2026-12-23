@@ -3,7 +3,6 @@ import { CFG } from '../src/config';
 import { Game } from '../src/game';
 import { careerLevel, awardExperience, commissionProject, projectOffers, constructionFactor, useOperatingReserve } from '../src/experience';
 import { deserialize, serialize, saveGame, loadGame, clearSave, importSave } from '../src/save';
-import { SwingMeter } from '../src/swing';
 import { run } from './helpers';
 import { createTestCourse, createTestCampaign } from './fixtures/classic-course';
 
@@ -78,23 +77,7 @@ describe('restoration projects and progression', () => {
   });
 });
 
-describe('swing timing and closing reports', () => {
-  it('has a deterministic perfect window and stops when struck', () => {
-    const m = new SwingMeter(); m.start();
-    expect(m.offset).toBe(-1); expect(m.quality).toBe(0);
-    m.update(.4); expect(m.quality).toBeCloseTo(1);
-    expect(m.strike()).toBeCloseTo(0); expect(m.active).toBe(false);
-    const offset = m.offset; m.update(5); expect(m.offset).toBe(offset);
-  });
-  it('timing changes the owner shot without consuming simulation randomness or money', () => {
-    const clean = new Game(createTestCourse()), poor = new Game(createTestCourse());
-    clean.owner.start(clean); poor.owner.start(poor);
-    const rng = clean.rng.state, cash = clean.cash;
-    clean.owner.hit(clean, 0); poor.owner.hit(poor, 1);
-    expect(clean.owner.lastStrike).toBe('Pure strike'); expect(poor.owner.lastStrike).toContain('Late');
-    expect(clean.owner.flight!.shot.air).not.toEqual(poor.owner.flight!.shot.air);
-    expect(clean.rng.state).toBe(rng); expect(clean.cash).toBe(cash);
-  });
+describe('closing reports', () => {
   it('records a separate closing ledger and can disable reports', () => {
     const g = new Game(createTestCourse()); run(g, CFG.day.seconds + 1);
     expect(g.pendingRecap?.day).toBe(1); expect(g.day).toBe(2);
@@ -133,10 +116,8 @@ describe('save compatibility and recovery', () => {
       const d = JSON.parse(serialize(new Game(createTestCourse()))); mutate(d); expect(deserialize(JSON.stringify(d))).toBeNull();
     }
   });
-  it('keeps an intentional pause through a practice round, and keeps the chosen running speed', () => {
+  it('keeps an intentional pause, and keeps the chosen running speed', () => {
     const g = new Game(createTestCourse()); g.setSpeed(3); g.pause();
-    expect(deserialize(serialize(g))!.game.settings).toMatchObject({ paused: true, speed: 3 });
-    g.owner.start(g);
     expect(deserialize(serialize(g))!.game.settings).toMatchObject({ paused: true, speed: 3 });
   });
   it('preserves preferences, career progress, and the pending closing report', () => {

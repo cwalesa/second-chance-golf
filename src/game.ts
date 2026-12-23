@@ -1,13 +1,12 @@
 import { Experience, freshExperience, awardExperience, constructionFactor } from './experience';
 import type { Feedback } from './feedback';
-import { createWilderness, newLandSeed, placeClubhouse, relocateClubhouse, suggestClubhouse } from './wilderness';
+import { createWilderness, newLandSeed, firstClubhouseProblem, placeClubhouse, relocateClubhouse, suggestClubhouse } from './wilderness';
 import { assessDesign } from './design';
 import { CampaignState, freshCampaign, GOALS, CHAIN, goalMet } from './campaign';
 import { DailyState, KINDS, challengeDone, freshDaily } from './daily';
 import { reserveLots, lotFor } from './lots';
 import { FirstRoundState, firstRoundResult, freshFirstRound, isPayingRound } from './first-round';
 import { AMENITY_KINDS, CART_PRICE, FLEET_BASE, FLEET_WITH_BARN, ITEMS, buildingUpkeep, countOf } from './items';
-import { OwnerRound, OwnerRecord } from './owner';
 import { CFG } from './config';
 import { Rng } from './rng';
 import { World, Hole, computeZones, hash2, holeCondition, idx, parcelCols, parcelRows, validateHole, Validation } from './terrain';
@@ -30,7 +29,6 @@ import { DecisionState, dailyDecisions, freshDecisions, heatPlan } from './decis
 import { Identity, computeIdentity } from './identity';
 import { QualityContext, effectiveHoles, holeEnjoyment, holeQuality, playKind, segmentMix, segmentOf, summarisePlays } from './quality';
 import { setCourseSetup } from './physics';
-import { setUpOpening } from './opening';
 import type { Golfer } from './sim';
 import { DIFFICULTIES, Difficulty } from './rules';
 import { ChallengeState, challengeById, judgeChallenge } from './challenges';
@@ -126,8 +124,6 @@ export class Game {
   campaign: CampaignState = freshCampaign();
   staff: Record<StaffId, boolean> = { gardener: false, ranger: false, host: false };
   members: Member[] = [];
-  owner = new OwnerRound();
-  ownerRecords: OwnerRecord[] = [];
   landings: Landing[] = [];
   /** Optional map overlay: shot landings, trouble spots, queues at tees, or each hole's quality flag. Not saved. */
   overlay: 'off' | 'landings' | 'trouble' | 'queues' | 'quality' = 'off';
@@ -265,24 +261,10 @@ export class Game {
     this.applyRegion();
   }
 
-  /**
-   * A new course from the start screen: the clubhouse on the best spot in the starting block and the designed opening
-   * par 4 beside it, open and ready to play (opening.ts). Its "open your first hole" goal is marked done without a payment;
-   * finishing the opening round in the tutorial pays instead.
-   */
-  setUpNewCourse(): boolean {
-    const res = setUpOpening(this.world);
-    if (!res) return false;
-    this.selectedHole = 1;
-    // goals the course is handed (an open first hole, sand beside its green) count as done, without a payment
-    this.catchUpGoals(true);
-    this.dirtySave = true;
-    return true;
-  }
   /** Blank-canvas start: put the clubhouse where the player chose. It is the club's first gift, so it costs nothing. */
   buildClubhouse(at: { x: number; y: number }, flip = false): boolean {
     if (this.world.clubhouse) return false;
-    const why = placeClubhouse(this.world, at, flip);
+    const why = firstClubhouseProblem(this.world, at, flip) ?? placeClubhouse(this.world, at, flip);
     if (why) {
       this.notify('bad', why);
       return false;
@@ -476,14 +458,12 @@ export class Game {
   dismiss(id: StaffId) { if (id in STAFF) { this.staff[id] = false; this.dirtySave = true; } }
   /** Designing stops the business clock. Leaving design never restarts it; only an explicit resume does. */
   enterDesign() {
-    if (this.owner.active) return;
     if (!this.designMode) this.designMode = true;
     if (!this.settings.paused) { this.settings.paused = true; this.dirtySave = true; this.notify('info', 'Designing: time is paused. Tap Resume when you are ready.'); }
   }
   /** Stop designing but leave time paused. */
   exitDesign() { this.designMode = false; }
   toggleDesignMode() {
-    if (this.owner.active) return;
     if (this.designMode) this.exitDesign(); else this.enterDesign();
   }
   /** Hold time. The selected running speed is kept for the resume. */
@@ -513,6 +493,8 @@ export class Game {
   /** The course welcomes guests. This is the one explicit step that starts the business clock on a new course. */
   openForBusiness(): boolean {
     if (this.settings.open) return this.resume();
+    // a new course opens with every hole that is ready, so the player need not open each one first
+    if (this.world.clubhouse && !this.openHoles.length) this.openReadyHoles();
     const why = this.openProblem;
     if (why) { this.notify('bad', why); return false; }
     this.settings.open = true;
@@ -522,9 +504,16 @@ export class Game {
     this.dirtySave = true;
     return true;
   }
+  /** What a new hole costs as a share of its price: half while the tutorial is teaching, for its three holes. */
+  get newHoleRate(): number { return !this.tutorial.done && !this.tutorial.replay && this.world.holes.length < 3 ? 0.5 : 1; }
+  /** Open every closed hole that can open. Returns how many did. */
+  openReadyHoles(): number {
+    let n = 0;
+    for (const h of this.world.holes) if (!h.open && this.validate(h.id).ok && this.openHole(h.id).ok) n++;
+    return n;
+  }
   /** What is holding the business clock, if anything. */
-  get timeHold(): 'owner' | 'unopened' | 'design' | 'paused' | null {
-    if (this.owner.active) return 'owner';
+  get timeHold(): 'unopened' | 'design' | 'paused' | null {
     if (!this.settings.open || !this.world.clubhouse) return 'unopened';
     if (this.designMode) return 'design';
     return this.settings.paused ? 'paused' : null;
@@ -535,13 +524,11 @@ export class Game {
   get hasTestGolfers(): boolean { return this.sim.golfers.some((g) => g.test); }
   /** How fast the frame loop should run the simulation: 0 means nothing moves. */
   get timeScale(): number {
-    if (this.owner.active) return 0;
     if (this.businessRunning) return this.settings.speed;
     return this.hasTestGolfers ? TEST_SPEED : 0;
   }
   /** One frame-loop step honouring every pause reason. Test golfers still play while the business is held. */
   advance(dt: number) {
-    if (this.owner.active) return;
     if (this.businessRunning) this.step(dt);
     else if (this.hasTestGolfers) this.stepTest(dt);
   }

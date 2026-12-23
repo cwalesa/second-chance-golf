@@ -78,7 +78,7 @@ export interface Golfer {
   walkT: number;
   /** Riding a rented cart (its trim colour), or absent. */
   cart?: number;
-  /** Shirt colour for someone who is not an ordinary guest (the player, a rival). Drawing only. */
+  /** Shirt colour for someone who is not an ordinary guest (a professional, say). Drawing only. */
   outfit?: string;
   /** Which way the golfer last moved on the ground, in radians; the cart points the same way. */
   heading?: number;

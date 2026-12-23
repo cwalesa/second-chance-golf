@@ -5,7 +5,7 @@ import { planNewHole, planPaint } from '../src/editing';
 import { T, idx } from '../src/terrain';
 import { deserialize, serialize } from '../src/save';
 import { suggestClubhouse, suggestFirstHole } from '../src/wilderness';
-import { testObservation, testResultLine } from '../src/tutorial-state';
+import { TUTORIAL_VERSION, testObservation, testResultLine } from '../src/tutorial-state';
 import { DT } from './helpers';
 import { createTestCourse } from './fixtures/classic-course';
 
@@ -105,21 +105,6 @@ describe('design pause', () => {
     expect(g.speedShown).toBe(1);
     expect(g.businessRunning).toBe(true);
   });
-  it('a practice round, and closing it, never resume a paused business', () => {
-    const g = running();
-    g.enterDesign();
-    g.exitDesign();
-    g.owner.start(g);
-    expect(g.timeHold).toBe('owner');
-    expect(g.timeScale).toBe(0);
-    g.owner.stop(g);
-    expect(g.timeHold).toBe('paused');
-    // and a running business is not stopped by one
-    g.resume();
-    g.owner.start(g);
-    g.owner.stop(g);
-    expect(g.businessRunning).toBe(true);
-  });
   it('pause and the saved speed survive a reload', () => {
     const g = running();
     g.enterDesign();
@@ -216,11 +201,11 @@ describe('time away', () => {
 describe('tutorial state on the real course', () => {
   it('a new course starts the tutorial, and its progress survives a reload', () => {
     const g = new Game(undefined, 5, { region: 'coast', name: 'Salt Marsh' });
-    expect(g.tutorial).toMatchObject({ step: 0, done: false, v: 3 });
+    expect(g.tutorial).toMatchObject({ step: 0, done: false, v: TUTORIAL_VERSION });
     expect(g.practice).toBe(false);
     g.tutorial.step = 4;
     const back = deserialize(serialize(g))!.game;
-    expect(back.tutorial).toMatchObject({ step: 4, done: false, v: 3 });
+    expect(back.tutorial).toMatchObject({ step: 4, done: false, v: TUTORIAL_VERSION });
     expect(back.region).toBe('coast');
     expect(back.name).toBe('Salt Marsh');
     expect(back.settings).toMatchObject({ paused: true, open: false });

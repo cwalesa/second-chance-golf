@@ -1,10 +1,11 @@
 // Designing by touch at iPhone size: one finger works, two fingers move the map, and everything needed is on screen.
-module.exports = async ({ browser, base, freshCourse, touch, ok, waitCamera }) => {
+module.exports = async ({ browser, base, freshCourse, touch, ok, waitCamera, withClubhouse }) => {
   for (const kind of ['phone', 'narrow']) {
     const { page, ctx, errors } = await freshCourse(browser, base, kind);
     const t = await touch(page);
     const g = (fn, a) => page.evaluate(fn, a);
-    await g(() => { const s = window.scg; s.tutorial.exit(); s.game.cash = 90000; s.game.clubLevel = 1; s.ui.tab = 'build'; s.ui.refresh(true); s.ui.onInsets(); });
+    await withClubhouse(page);
+    await g(() => { const s = window.scg; s.game.cash = 90000; s.game.clubLevel = 1; s.ui.tab = 'build'; s.ui.refresh(true); s.ui.onInsets(); });
     await page.waitForTimeout(800);
     const state = () => g(() => { const e = window.scg.editor, p = e.proposal; return { tool: e.tool, tiles: p ? p.tiles.length : 0, cost: p ? p.cost : 0, cash: window.scg.game.cash, holes: window.scg.game.world.holes.length, bends: e.shapingBends.length }; });
     const cam = () => g(() => ({ ...window.scg.renderer.cam }));

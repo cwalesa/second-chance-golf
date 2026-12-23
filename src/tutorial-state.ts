@@ -1,11 +1,11 @@
 /** Saved progress through the first-course tutorial. Pure data, so the game and saves can use it without the interface. */
-export const TUTORIAL_VERSION = 3;
+export const TUTORIAL_VERSION = 4;
 export interface TutorialState {
   step: number;
   done: boolean;
-  /** 3 = play the opening par 4, then build; 2 = the build-first tutorial. Missing = a save from before it existed (or the old practice course). */
+  /** 4 = design a par 3, a par 4 and a par 5, then place the clubhouse; 3 = play the opening par 4; 2 = the build-first tutorial. Missing = a save from before it existed (or the old practice course). */
   v?: number;
-  /** Replaying from the menu on an existing course: the opening hole only, nothing paid. */
+  /** Replaying from the menu on an existing course: the three design lessons only, and nothing is built or charged. */
   replay?: boolean;
 }
 export const freshTutorial = (): TutorialState => ({ step: 0, done: false, v: TUTORIAL_VERSION });

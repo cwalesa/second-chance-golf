@@ -125,7 +125,7 @@ export class UI {
       if (what === 'club') this.sheet = 'half';
       this.cache.delete('side');
     };
-    editor.onChange = () => this.updateConfirm();
+    editor.onChange = () => { this.updateConfirm(); if (this.tstate) this.updateChip(); };
     editor.onBuilt = (label, cost) => this.builtToast(label, cost);
   }
 
@@ -332,7 +332,6 @@ export class UI {
           if (this.mobile) this.tab = 'none';
         }
         else if (el.dataset.act === 'focus') { this.editor.focusHole(); if (this.mobile) this.tab = 'none'; }
-        else if (el.dataset.act === 'playhole') this.startRound(false);
         else if (el.dataset.act === 'undo') this.editor.undo();
         else if (el.dataset.act === 'watch') { this.game.selectedGolfer = id; this.game.followGolfer = id; if (this.mobile) this.tab = 'none'; }
         else if (el.dataset.act === 'open') this.openFromPanel(id);
@@ -351,6 +350,7 @@ export class UI {
           if (lot) this.editor.focusPoints([{ x: lot.x, y: lot.y }, { x: lot.x + (sz.w ?? 1), y: lot.y + (sz.h ?? 1) }, ...(club ? [{ x: club.x + 3, y: club.y + 2 }] : [])]);
           else this.toast('There is no clear ground left near the clubhouse.', 'bad');
         }
+        else if (el.dataset.act === 'placeclub') { this.placeClubhouse(); return; }
         else if (el.dataset.act === 'newcourse') { this.confirmReset(true); return; }
         else if (el.dataset.act === 'gobuildings') {
           this.traySet = 'buildings';
@@ -456,10 +456,10 @@ export class UI {
     switch (g.timeHold) {
       case 'design': return { cap: 'Designing · paused', act: 'Resume', icon: 'play', hold: 'design', off: false };
       case 'paused': return { cap: 'Time paused', act: 'Resume', icon: 'play', hold: 'paused', off: false };
-      case 'owner': return { cap: 'Practice round', act: 'Playing', icon: 'play', hold: 'paused', off: true };
       case 'unopened': {
         // While the tutorial is teaching, its own last step offers Open for business; the bar only labels the pause until then.
         const teaching = !g.tutorial.done && g.tutorial.step < TUTORIAL_STEPS - 1;
+        if (!g.world.clubhouse && !teaching) return { cap: 'Setting up · paused', act: this.editor.placingClub ? 'Placing clubhouse' : 'Place clubhouse', icon: 'club', hold: 'unopened', off: this.editor.placingClub };
         const can = !!g.world.clubhouse && !teaching;
         return { cap: 'Setting up · paused', act: can ? 'Open for business' : 'Paused', icon: can ? 'play' : 'pause', hold: 'unopened', off: !can };
       }
@@ -653,7 +653,7 @@ export class UI {
       const ok = !!spot && !spot.problem && this.editor.clubLocked;
       const moving = this.editor.relocClub;
       const msg = !spot ? 'Tap or click the ground to place it.' : spot.problem ? spot.problem : this.editor.clubLocked ? (moving ? 'Tap elsewhere to move it. Rotate turns it the other way. The entrance road moves with it.' : 'Trees will be cleared. An entrance road is included.') : 'Tap or click to choose this spot.';
-      const html = `<span class="cf-text"><b>${moving ? 'Move your clubhouse' : 'Place your clubhouse'}</b><span class="cf-sub ${spot?.problem ? 'bad' : ''}">${escapeHtml(msg)}</span></span><button class="btn" id="clubRot" aria-label="Rotate the clubhouse">Rotate</button>${moving ? '<button class="btn" id="clubNo">Cancel</button>' : '<button class="btn" id="clubSuggest">Suggest a spot</button>'}<button class="btn primary" id="clubOk" ${ok ? '' : 'disabled'}>${moving ? 'Move here' : 'Build here'}</button>`;
+      const html = `<span class="cf-text"><b>${moving ? 'Move your clubhouse' : 'Place your clubhouse'}</b><span class="cf-sub ${spot?.problem ? 'bad' : ''}">${escapeHtml(msg)}</span></span><button class="btn" id="clubRot" aria-label="Rotate the clubhouse">Rotate</button>${moving ? '' : '<button class="btn" id="clubSuggest">Suggest a spot</button>'}${this.game.tutorial.done ? '<button class="btn" id="clubNo">Cancel</button>' : ''}<button class="btn primary" id="clubOk" ${ok ? '' : 'disabled'}>${moving ? 'Move here' : 'Build here'}</button>`;
       if (this.cache.get('confirm') !== html) {
         this.cache.set('confirm', html);
         el.innerHTML = html;
@@ -716,7 +716,7 @@ export class UI {
     const what = p ? (p.tiles.length ? `${p.tiles.length} tile${p.tiles.length === 1 ? '' : 's'}` : 'No terrain change') : '';
     const shaping = this.editor.shaping;
     const bendTool = shaping && this.editor.tool === 'bend';
-    const placing = !p && !bendTool && this.editor.isPlacement && !this.game.owner.active && (!this.mobile || this.tab === 'build' || this.tab === 'none');
+    const placing = !p && !bendTool && this.editor.isPlacement && (!this.mobile || this.tab === 'build' || this.tab === 'none');
     const hn = this.game.selectedHole;
     const hint = this.editor.tool === 'tee' ? `Tap where hole ${hn}'s new tee goes` : this.editor.tool === 'cup' ? `Tap where hole ${hn}'s new green goes` : this.editor.tool === 'bend' ? `Tap a new turning point for hole ${hn}` : this.editor.buildStarted ? 'Now tap where the green goes' : 'Tap where the tee goes';
     const building = this.editor.tool === 'build';
@@ -741,7 +741,7 @@ export class UI {
     if (holeCard) {
       const id = nh?.id ?? hn, name = nh?.name ?? this.game.world.holes.find((h) => h.id === hn)?.name ?? '';
       const title = building && !nh ? 'New hole' : `${id}. ${name}`;
-      const facts = ui ? `Par ${ui.par} · ${ui.total} yd${legs}` : `${hint}.`;
+      const facts = ui ? `Par ${ui.par} · ${ui.total} yd${legs}${nh && this.game.newHoleRate < 1 ? ' · half price' : ''}` : `${hint}.`;
       const pars = `<span class="cf-group" role="group" aria-label="Par"><b>Par</b>${[3, 4, 5].map((n) => `<button class="mini ${n === ed.par ? 'on' : ''}" data-par="${n}" aria-pressed="${n === ed.par}">${n}</button>`).join('')}</span>`;
       const w = ed.width;
       const widths = `<span class="cf-group" role="group" aria-label="Fairway width"><b>Fairway</b>${([['narrow', 6], ['normal', 11], ['wide', 17]] as const).map(([k, px]) => `<button class="mini ${FAIRWAY_HALF[k] === w ? 'on' : ''}" data-width="${k}" aria-label="${k === 'normal' ? 'standard' : k} fairway" aria-pressed="${FAIRWAY_HALF[k] === w}"><i class="fw" style="width:${px}px"></i></button>`).join('')}</span>`;
@@ -847,9 +847,17 @@ export class UI {
     this.game.setSpeed(speed);
     this.warnNoHoles();
   }
-  /** The Resume / Open for business button on the clock chip. */
+  /** Put the panels away and start choosing the clubhouse's spot. */
+  placeClubhouse() {
+    if (!this.editor.startPlaceClub()) return;
+    this.tab = 'none';
+    this.refresh(true);
+    this.onInsets();
+  }
+  /** The Place clubhouse / Resume / Open for business button on the clock chip. */
   chipAction() {
     const g = this.game;
+    if (!g.world.clubhouse) { this.placeClubhouse(); return; }
     if (!g.settings.open) { g.openForBusiness(); return; }
     if (!this.leaveDesignForResume()) return;
     g.resume();
@@ -911,15 +919,6 @@ export class UI {
     const back = this.modalReturn;
     this.modalReturn = null;
     if (back && back.isConnected) back.focus({ preventScroll: true });
-  }
-  /** Begin a round of the player's own: one hole, the whole course, or a match. */
-  startRound(all: boolean, rival?: string) {
-    this.editor.setTool('inspect');
-    this.menuOpen = false;
-    this.tab = 'none';
-    this.game.owner.start(this.game, all, false, rival);
-    this.refresh(true);
-    this.editor.focusHole();
   }
   openMenu() {
     const g = this.game;
@@ -1001,8 +1000,7 @@ export class UI {
     const sec = (t: string, items: string[]) => `<h3>${t}</h3><ul class="help-list">${items.map((x) => `<li>${x}</li>`).join('')}</ul>`;
     const m = this.modal(`<h2>How to play</h2><div class="help">
       ${sec('The idea', ['Build golf holes, open them, and golfers pay to play.', 'Happy golfers come back, spend more and join as members.', 'The bar under the clock always shows your next goal. Tap it for the full list.'])}
-      ${sec('Moving around', ['Drag with one finger (or the mouse) to move the map. Pinch, the mouse wheel or + and − to zoom; arrow keys pan.', 'Tap a hole, a golfer or the clubhouse to open its panel.', 'The buttons on the right jump to the clubhouse, the active hole and, in a round of your own, your ball. The map button shows the whole property, with its landmarks.'])}
-      ${sec('Playing a hole yourself', ['Open hole panels have Play it yourself. Tap where you want the ball to go: it flies toward that spot, up to the club\'s range.', 'Pick a club by distance: Driver about 250 yards, Iron 170, Wedge 80, Putter on the green.', 'Start the swing, then Strike as the marker crosses the centre line. Early pulls left, late pushes right.', 'Replay the tutorial any time from this menu.'])}
+      ${sec('Moving around', ['Drag with one finger (or the mouse) to move the map. Pinch, the mouse wheel or + and − to zoom; arrow keys pan.', 'Tap a hole, a golfer or the clubhouse to open its panel.', 'The buttons on the right jump to the clubhouse and the active hole. The map button shows the whole property, with its landmarks.'])}
       ${sec('Your land', ['You start with the middle of the property. Buy land (in the Design tray) to build beyond it.', 'Landmarks out there (a lake, an orchard, a high meadow) make the holes beside them more scenic.'])}
       ${sec('Building', ['Menu, then Design. Pick <b>New hole</b>, tap where the tee goes, then the green (or tap <b>Suggest a hole</b>), then <b>Build</b>.', 'Tap a pin to pick it up, then drag it. Tap a plus sign to bend the hole. To change a hole later, tap it with <b>Move</b> selected, or pick <b>Shape</b>.', 'To paint fairway, sand, water or trees: pick one, tap <b>Paint</b>, then draw with one finger. Tap <b>Move</b> to go back to moving the map. Until Paint is on, one finger never changes the course.', 'Nothing is charged until you tap Build, and Undo gives the money back.', 'Building on a hole closes it. The bar at the top offers <b>Open it</b> when you are done.'])}
       ${sec('Time', ['Course tools pause the clock so you can design without hurry. <b>Resume</b> starts it again.', 'Decorating, placing buildings and repairing turf do not pause.', 'The button beside Pause changes speed: 1×, 3× or 8×.'])}
@@ -1018,7 +1016,7 @@ export class UI {
   }
   private settingsModal() {
     const prefs = this.game.preferences;
-    const m = this.modal(`<h2>Sound and day reports</h2><div class="preference-list">${([['music','Music','A relaxed tune while you build.'],['sound','Sound effects','Swing, build and reward sounds.'],['haptics','Touch feedback','Short vibration on touch devices.'],['dailyReports','End-of-day reports','Pause at closing time to show the day’s figures.']] as const).map(([id,title,detail]) => `<label><span><b>${title}</b><small>${detail}</small></span><input type="checkbox" data-pref="${id}" ${prefs[id] ? 'checked' : ''}/></label>`).join('')}</div><p class="dim">Career: ${CAREER[careerLevel(this.game)].title} · ${this.game.experience.xp} XP</p><div class="actions"><button class="btn primary" id="settingsDone">Done</button></div>`);
+    const m = this.modal(`<h2>Sound and day reports</h2><div class="preference-list">${([['music','Music','A relaxed tune while you build.'],['sound','Sound effects','Building and reward sounds.'],['haptics','Touch feedback','Short vibration on touch devices.'],['dailyReports','End-of-day reports','Pause at closing time to show the day’s figures.']] as const).map(([id,title,detail]) => `<label><span><b>${title}</b><small>${detail}</small></span><input type="checkbox" data-pref="${id}" ${prefs[id] ? 'checked' : ''}/></label>`).join('')}</div><p class="dim">Career: ${CAREER[careerLevel(this.game)].title} · ${this.game.experience.xp} XP</p><div class="actions"><button class="btn primary" id="settingsDone">Done</button></div>`);
     m.querySelectorAll<HTMLInputElement>('[data-pref]').forEach(input => { input.onchange = () => { (this.game.preferences as unknown as Record<string, boolean>)[input.dataset.pref!] = input.checked; this.game.dirtySave = true; }; });
     (m.querySelector('#settingsDone') as HTMLElement).onclick = () => this.closeModal();
   }
@@ -1157,7 +1155,7 @@ export class UI {
     return {
       open,
       pending: { round: fr.done && !fr.shown && !!fr.result, goal: !!g.goalJustDone || g.cheers.length > 0, recap: !!g.pendingRecap },
-      blocked: document.body.classList.contains('coaching') || this.menuOpen || (this.modalOpen && open !== 'recap') || this.introOpen || g.owner.active,
+      blocked: document.body.classList.contains('coaching') || this.menuOpen || (this.modalOpen && open !== 'recap') || this.introOpen,
       // a tool in hand (painting, decorating, placing) means the player is busy on the map: cards wait until it is put down
       calm: !e.proposal && !e.isPlacement && !e.drag && !e.placingClub && !e.bGhost && (e.tool === 'inspect' || e.tool === 'pan'),
       panelOpen: this.tab !== 'none' && this.tab !== 'build', // the build tray sits below the map; the cards ride above it
@@ -1333,7 +1331,7 @@ export class UI {
     this.updateChip();
     {
       const spd = this.$('spd') as HTMLButtonElement;
-      const show = g.settings.open && !!g.world.clubhouse && !g.owner.active;
+      const show = g.settings.open && !!g.world.clubhouse;
       if (spd.hidden === show) spd.hidden = !show;
       const label = g.settings.speed === 0.5 ? '½×' : `${g.settings.speed}×`;
       if (this.cache.get('spd') !== label) { this.cache.set('spd', label); spd.innerHTML = `${icon('fast')}<span>${label}</span>`; spd.title = 'Speed: tap to change'; }
@@ -1388,7 +1386,7 @@ export class UI {
     this.$('tools').dataset.cat = this.cat;
     this.$('tools').querySelectorAll('[data-cat]').forEach((b) => b.classList.toggle('on', (b as HTMLElement).dataset.cat === this.cat));
     const bbar = this.$('brushbar');
-    bbar.style.display = this.editor.isPaint && !this.game.owner.active && (!this.mobile || this.tab === 'build') ? '' : 'none';
+    bbar.style.display = this.editor.isPaint && (!this.mobile || this.tab === 'build') ? '' : 'none';
     const pen = this.editor.pen;
     document.body.classList.toggle('pen-on', pen);
     document.body.classList.toggle('brush-tool', bbar.style.display !== 'none');
@@ -1789,7 +1787,7 @@ export class UI {
     }
     if (cupWorn) html += `<div class="note warn">The green is worn around the cup (${Math.round(cupCond)} out of 100). Golfers judge the turf by where they putt.</div><div class="btnrow"><button class="btn" data-act="repairgreen" ${repair.cost > g.cash ? 'disabled' : ''}>Repair green · ${fmtMoney(repair.cost)}</button>${allRepair.tiles.length > repair.tiles.length ? `<button class="btn" data-act="repairall" ${allRepair.cost > g.cash ? 'disabled' : ''}>Every green · ${fmtMoney(allRepair.cost)}</button>` : ''}</div>`;
     html += h.open
-      ? `<div class="btnrow hole-actions"><button class="btn primary" data-act="testgolfers">Test golfers</button><button class="btn" data-act="playhole">Play it yourself</button><button class="btn" data-act="close" data-id="${h.id}">Close hole</button></div>`
+      ? `<div class="btnrow hole-actions"><button class="btn primary" data-act="testgolfers">Test golfers</button><button class="btn" data-act="close" data-id="${h.id}">Close hole</button></div>`
       : `<div class="btnrow hole-actions"><button class="btn primary big wide" data-act="open" data-id="${h.id}" ${v.ok ? '' : 'disabled'}>Open hole</button></div>${v.ok ? `<p class="dim small">Opening it lets golfers play.${g.settings.open ? '' : ' Time stays paused until you open for business.'}</p>` : ''}`;
     html += `</div>`;
     html += holeReportHtml(g, h);
@@ -1934,7 +1932,7 @@ export class UI {
     const nextSeason = (si + 1) % 4;
     let html = `<div class="sec"><div class="clubhead"><canvas id="clubLogo" width="240" height="240" aria-label="Club logo"></canvas><div><div class="t big">${escapeHtml(g.name)}</div><div class="dim">${r.name} · ${g.season.name}, year ${g.stats.years}</div><div class="stars lg">${stars(g.stars)} <span class="dim">${g.stars.toFixed(1)}</span></div></div></div>
       <div class="btnrow"><button class="btn" data-act="renameclub">Rename</button><button class="btn" data-act="editlogo">Edit logo</button></div></div>`;
-    html += `<div class="sec"><h3>Clubhouse</h3><div class="card"><div class="row"><span class="t">${club.name}</span><span class="dim">Level ${g.clubLevel + 1} of ${CLUB_LEVELS.length}</span></div><div class="dim">${club.blurb}</div>
+    html += `<div class="sec"><h3>Clubhouse</h3><div class="card"><div class="row"><span class="t">${club.name}</span><span class="dim">Level ${g.clubLevel + 1} of ${CLUB_LEVELS.length}</span></div><div class="dim">${club.blurb}</div>${g.world.clubhouse ? '' : '<button class="btn primary" data-act="placeclub">Place your clubhouse</button>'}
       <div class="row"><span class="k">Demand</span><span>+${Math.round((club.demand - 1) * 100)}%</span></div><div class="row"><span class="k">Clubhouse spending</span><span>+${Math.round((club.shop - 1) * 100)}%</span></div><div class="row"><span class="k">Fair price</span><span>+${fmtMoney(club.fair)}</span></div><div class="row"><span class="k">Max holes</span><span>${g.maxHoles}</span></div>`;
     if (next) {
       // the rating gate and the price are separate: meeting one says nothing about the other
