@@ -82,16 +82,29 @@ const clickSel = (page, sel) => page.evaluate((sel) => { const e = [...document.
 const coachText = (page) => page.evaluate(() => { const c = document.getElementById('coach'); return c && !c.hidden ? c.querySelector('.coach-short')?.textContent ?? null : null; });
 const waitCamera = async (page) => { for (let i = 0; i < 40; i++) { if (!(await page.evaluate(() => window.scg.renderer.cameraMoving))) return; await page.waitForTimeout(100); } };
 
-/** Give a fresh course a clubhouse (the tutorial is left in place unless `exitTutorial`). */
-async function withClubhouse(page, { exitTutorial = true } = {}) {
-  await page.evaluate(async (exit) => {
+/** Give a fresh course (open land) a clubhouse and one open par 4, at no cost, and leave the tutorial. The course is not open for business yet. */
+async function withClubhouse(page) {
+  await page.evaluate(async () => {
     const { suggestClubhouse } = await import('/src/wilderness.ts');
     const s = window.scg;
     const c = suggestClubhouse(s.game.world);
     s.game.buildClubhouse({ x: c.x, y: c.y });
-    if (exit) s.tutorial.exit();
-  }, exitTutorial);
-  await page.waitForTimeout(400);
+    s.tutorial.exit();
+    const { suggestHole } = await import('/src/layout.ts');
+    const { planNewHole } = await import('/src/editing.ts');
+    const g = s.game, cash = g.cash, h = suggestHole(g.world, 1, { par: 4 });
+    g.cash = 1e6;
+    g.commitEdit(planNewHole(g.world, 1, h.tee, h.cup, { par: 4, bends: h.bends }));
+    g.openHole(1);
+    g.cash = cash;
+    if (g.openHoles.length !== 1) throw new Error('the helper hole did not open');
+    // these suites start after the first goals and their pop-ups
+    g.undoStack = []; g.redoStack = [];
+  });
+  for (let i = 0; i < 6; i++) {
+    await page.waitForTimeout(400);
+    await page.evaluate(() => { window.scg.game.cheers = []; const p = document.getElementById('goalpop'); (p?.querySelector('[data-gp="collect"]') || p)?.click(); });
+  }
 }
 const suggestedHole = (page) => page.evaluate(async () => { const { suggestFirstHole } = await import('/src/wilderness.ts'); return suggestFirstHole(window.scg.game.world); });
 

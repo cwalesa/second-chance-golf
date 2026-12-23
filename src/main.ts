@@ -39,8 +39,6 @@ async function boot() {
     document.body.append(splash);
     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
     game = new Game(undefined, Math.floor(Math.random() * 1e9), opts);
-    // every new course starts with its clubhouse and the designed opening par 4 (opening.ts)
-    game.setUpNewCourse();
     window.setTimeout(() => { splash.classList.add('out'); window.setTimeout(() => splash.remove(), 400); }, 350);
   }
   game.applyRegion();
@@ -132,7 +130,7 @@ async function boot() {
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
     studio.update(dt);
-    // Every reason time can be held (pause, design, an unopened course, a practice round) lives in the game; test golfers still play when only the business is held.
+    // Every reason time can be held (pause, design, an unopened course) lives in the game; test golfers still play when only the business is held.
     const speed = game.pendingRecap || ui.modalOpen || ui.menuOpen || ui.introOpen || document.hidden ? 0 : game.timeScale;
     acc += dt * speed;
     let steps = 0;
@@ -166,7 +164,6 @@ async function boot() {
   // iOS only shows :active (the pressed look) when a touch listener exists
   document.addEventListener('touchstart', () => {}, { passive: true });
   ui.onReplayTutorial = () => tutorial.replay();
-  studio.onRetry = () => tutorial.retried();
   (window as unknown as { scg: unknown }).scg = { game, renderer, editor, ui, tutorial, feedback, studio };
 
   if ('serviceWorker' in navigator && import.meta.env.PROD) navigator.serviceWorker.register('./sw.js').catch(() => {});

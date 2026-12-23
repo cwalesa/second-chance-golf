@@ -8,7 +8,7 @@ import { CFG } from './config';
 import { suggestHole } from './layout';
 import { holeQuality } from './quality';
 import { clubDims, Hole, MAX_BENDS, Pt, holeBends, idx, inBounds, validateHole } from './terrain';
-import { clubhouseProblem, relocateProblem, suggestClubhouse } from './wilderness';
+import { firstClubhouseProblem, relocateProblem, suggestClubhouse } from './wilderness';
 
 export interface Preview {
   tool: ToolId;
@@ -305,7 +305,8 @@ export class Editor {
   }
   /** Zoom and centre so every given tile is on screen, clear of the panels. */
   focusPoints(pts: Pt[], maxZoom = 0.95) {
-    const width = this.r.cw - this.r.insets.l - this.r.insets.r - 40;
+    // on a phone the zoom buttons sit over the right edge: keep pins clear of them
+    const width = this.r.cw - this.r.insets.l - this.r.insets.r - (this.r.cw < 700 ? 110 : 40);
     const height = this.r.ch - this.r.insets.t - this.r.insets.b - 30;
     const points = pts.map((p) => projectGround(p.x * 32, p.y * 32));
     const spanX = Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x)) + 240;
@@ -328,7 +329,7 @@ export class Editor {
     // Decorating, placing buildings and repairing turf are not design changes: guests keep playing while you do them.
     if (t !== 'inspect' && t !== 'pan' && t !== 'decor' && t !== 'repair') this.game.enterDesign();
     if (t !== 'decor' && this.bGhost) { this.bGhost = null; this.syncGhost(); }
-    if (t !== 'decor' && this.relocClub) this.cancelClub();
+    if (t !== 'decor' && this.placingClub) this.cancelClub();
     this.cancelStroke();
     if (this.pending && !(t === 'build' && this.tool === 'build')) { this.clearPending(); this.steps = []; this.undone = []; }
     if (t === 'build' && this.tool !== 'build') { this.parAuto = true; this.newFw = FAIRWAY_HALF.normal; }
@@ -516,7 +517,7 @@ export class Editor {
     this.confirm();
   }
   private newHolePlan(tee: Pt, cup: Pt) {
-    return planNewHole(this.game.world, this.game.nextHoleId(), tee, cup, { par: this.parAuto ? undefined : this.newPar, bends: this.newBends, fw: this.newFw });
+    return planNewHole(this.game.world, this.game.nextHoleId(), tee, cup, { par: this.parAuto ? undefined : this.newPar, bends: this.newBends, fw: this.newFw, rate: this.game.newHoleRate });
   }
   /** Re-plan the pending new hole after its par or turning points changed. */
   private replanNew() {
@@ -542,7 +543,7 @@ export class Editor {
   // ---- bend editing: grab, drag, release, Build ----
   /** The hole whose route is being shaped: the new hole being planned, or the selected hole with the Dogleg tool. Bends come from the plan, so cancel and undo need no bookkeeping. */
   private routeCtx(): { hole: Hole | null; tee: Pt; cup: Pt; bends: Pt[] } | null {
-    if (this.game.owner.active || this.placingClub) return null;
+    if (this.placingClub) return null;
     if (this.tool === 'build' && this.pending?.newHole && this.buildTee && this.buildCup) return { hole: null, tee: this.buildTee, cup: this.buildCup, bends: this.newBends };
     if (this.tool === 'bend') {
       const hole = this.game.hole(this.game.selectedHole);
@@ -851,7 +852,7 @@ export class Editor {
     if (this.tool !== 'build') return;
     // a tee the player put down is kept; one that came from the last idea is not
     const own = this.buildTee && !this.buildCup ? this.buildTee : null;
-    const f = suggestHole(this.game.world, this.game.nextHoleId(), { par: this.parAuto ? undefined : this.newPar, tee: own, fw: this.newFw, seed: this.ideas++ });
+    const f = suggestHole(this.game.world, this.game.nextHoleId(), { par: this.parAuto ? undefined : this.newPar, tee: own, fw: this.newFw, seed: this.ideas++, upright: this.r.ch > this.r.cw });
     if (!f) { this.game.notify('bad', own ? 'No good hole starts from that tee. Try another spot for it.' : 'No room for that hole on your land. Try a shorter par, or buy land.'); return; }
     const s = this.snap(), was = { tee: this.buildTee, cup: this.buildCup, bends: this.newBends };
     this.buildTee = f.tee; this.buildCup = f.cup; this.newBends = f.bends;
@@ -1013,7 +1014,6 @@ export class Editor {
     this.startTile = this.tileAt(p); // the tile the finger actually landed on, whatever the camera does next
     this.moved = false;
     this.touch = e.pointerType !== 'mouse';
-    if (this.game.owner.active) { this.mode = 'inspect'; return; }
     this.game.followGolfer = 0;
     const handle = this.handleAt(p);
     this.pressed = null;
@@ -1199,7 +1199,7 @@ export class Editor {
     }
     if (this.mode === 'pan' && this.moved && e.pointerType !== 'mouse' && performance.now() - this.panT < 60 && this.tool === 'inspect' && Math.hypot(this.panVx, this.panVy) > 0.25) this.startGlide();
     const over = this.overCanvas(e);
-    if (this.mode === 'inspect' && !this.moved && !this.game.owner.active && e.pointerType !== 'mouse') {
+    if (this.mode === 'inspect' && !this.moved && e.pointerType !== 'mouse') {
       // double-tap the map to step in; a second double-tap steps out again
       const now = performance.now();
       if (now - this.lastTap.t < 320 && Math.hypot(p.x - this.lastTap.x, p.y - this.lastTap.y) < 28) {
@@ -1220,10 +1220,6 @@ export class Editor {
         this.startStroke(this.start);
         this.endStroke();
       } else if (over) this.commitPlace(this.startTile);
-    } else if (this.mode === 'inspect' && !this.moved && this.game.owner.active) {
-      // a tap aims the next shot; taps while the ball is in the air or after holing out are ignored, so nothing is aimed by accident
-      const o = this.game.owner;
-      if (!o.flight && !o.completed) { o.aim = this.r.toWorld(p.x, p.y); o.swing.cancel(); this.onChange(); }
     } else if (this.mode === 'inspect' && !this.moved) this.inspectAt(p);
     else if (this.mode === 'paint') this.endStroke();
     else if (this.mode === 'place' && over) this.commitPlace(this.moved ? this.tileAt(p) : this.startTile);
@@ -1574,9 +1570,23 @@ export class Editor {
     this.onChange();
   }
 
-  /** True until the player has chosen where the clubhouse goes, and again while a standing clubhouse is picked up to be moved or turned. */
+  /** True while the player is choosing where the first clubhouse goes, and while a standing one is picked up to be moved or turned. */
   get placingClub() {
-    return this.game.world.clubhouse === null || this.relocClub;
+    return this.siting || this.relocClub;
+  }
+  /** The first clubhouse is being placed. Holes can be built before it, so this only starts when the player asks (or the tutorial gets there). */
+  siting = false;
+  /** Begin placing the first clubhouse, on the best spot found; a tap elsewhere moves it. */
+  startPlaceClub(): boolean {
+    if (this.game.world.clubhouse || this.siting) return false;
+    if (this.proposal) { this.game.notify('info', 'Build or cancel your changes first, then place the clubhouse.'); return false; }
+    this.setTool('inspect');
+    this.cancelGhost();
+    this.siting = true;
+    this.clubLocked = false;
+    this.suggestClub();
+    this.onChange();
+    return true;
   }
   /** The standing clubhouse is lifted: the ghost is where it will go. */
   relocClub = false;
@@ -1588,7 +1598,7 @@ export class Editor {
     const dm = clubDims(this.clubFlip);
     const c = { x: t.x - Math.floor(dm.w / 2), y: t.y - Math.floor(dm.h / 2) };
     const w = this.game.world;
-    const problem = inBounds(w, c.x, c.y) && inBounds(w, c.x + dm.w, c.y + dm.h) ? (this.relocClub ? relocateProblem(w, c, this.clubFlip) : clubhouseProblem(w, c, this.clubFlip)) : 'Too close to the edge of the map.';
+    const problem = inBounds(w, c.x, c.y) && inBounds(w, c.x + dm.w, c.y + dm.h) ? (this.relocClub ? relocateProblem(w, c, this.clubFlip) : firstClubhouseProblem(w, c, this.clubFlip)) : 'Too close to the edge of the map.';
     this.clubSpot = { ...c, problem };
     if (lock) this.clubLocked = true;
     this.overlay.club = { ...this.clubSpot, flip: this.clubFlip };
@@ -1596,7 +1606,8 @@ export class Editor {
   }
   /** Jump to the best-looking legal spot. */
   suggestClub() {
-    const c = suggestClubhouse(this.game.world);
+    let c = suggestClubhouse(this.game.world, this.clubFlip);
+    if (!c) { c = suggestClubhouse(this.game.world, !this.clubFlip); if (c) this.clubFlip = !this.clubFlip; }
     if (!c) {
       this.game.notify('bad', 'No flat, dry spot found. Try scrolling to a meadow.');
       return;
@@ -1629,6 +1640,7 @@ export class Editor {
   /** Put the clubhouse back where it was. */
   cancelClub() {
     this.relocClub = false;
+    this.siting = false;
     this.clubSpot = null;
     this.clubLocked = false;
     this.overlay.club = null;
@@ -1644,6 +1656,7 @@ export class Editor {
       this.r.rise('club');
       const moved = this.relocClub;
       this.relocClub = false;
+      this.siting = false;
       this.clubSpot = null;
       this.clubLocked = false;
       this.overlay.club = null;

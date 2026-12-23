@@ -8,7 +8,7 @@ import { hash2, holeCondition, T } from './terrain';
 import { autoCourse, placeNear } from './layout';
 import { profile, saveProfile } from './profile';
 
-export type MetricId = 'profit' | 'members' | 'satisfaction' | 'days' | 'quality' | 'prestige' | 'round' | 'stars';
+export type MetricId = 'profit' | 'members' | 'satisfaction' | 'days' | 'quality' | 'prestige' | 'stars';
 export interface ChallengeDef {
   id: string;
   title: string;
@@ -20,7 +20,7 @@ export interface ChallengeDef {
   /** The terms, as short lines. */
   terms: string[];
   metric: MetricId;
-  /** Bronze, silver and gold marks. For 'days' and 'round' lower is better. */
+  /** Bronze, silver and gold marks. For 'days' lower is better. */
   marks: [number, number, number];
   /** The last day; the challenge is judged when it closes. */
   days: number;
@@ -43,16 +43,14 @@ const course = (pars: number[], seed: number, cash: number, club = 0) => (g: Gam
   g.settings.paused = true; g.settings.open = false;
   g.undoStack = []; g.redoStack = [];
 };
+/** A clubhouse and one open par 4, for challenges that begin near the beginning. */
+const oneHole = course([4], 2, 9000);
 
 export const CHALLENGES: ChallengeDef[] = [
   { id: 'shoestring', title: 'On a Shoestring', region: 'plains', seed: 4471, days: 8,
     story: 'Cheap prairie, a tin shack and barely enough in the tin to build a second hole.',
     aim: 'Earn as much operating profit as you can by the close of day 8.', terms: ['Starts with $6,000 and one hole', '8 days'],
-    metric: 'profit', marks: [4000, 6500, 9000], setup: (g) => { g.setUpNewCourse(); g.cash = 6000; } },
-  { id: 'captains-card', title: "The Captain's Card", region: 'coast', seed: 90210, days: 99,
-    story: 'Six holes along the shore and one card in your pocket. Never mind the books: just play.',
-    aim: 'Play one full round. Lowest score to par wins.', terms: ['One round, six holes', 'The wind is real'],
-    metric: 'round', marks: [6, 2, -1], setup: (g) => { course([4, 3, 4, 5, 3, 4], 5, 20000, 1)(g); } },
+    metric: 'profit', marks: [4000, 6500, 9000], setup: (g) => { oneHole(g); g.cash = 6000; } },
   { id: 'short-course', title: 'Small but Perfect', region: 'parkland', seed: 7313, days: 10,
     story: 'The council will allow a course here, provided nobody hits a driver.',
     aim: 'Earn the most operating profit by day 10 using par 3 holes only.', terms: ['Only par 3 holes can open', 'Starts with $9,000', '10 days'],
@@ -61,7 +59,7 @@ export const CHALLENGES: ChallengeDef[] = [
   { id: 'nine-by-autumn', title: 'Nine by Autumn', region: 'parkland', seed: 52817, days: 20,
     story: 'You told the paper there would be nine holes before the leaves turned. The paper printed it.',
     aim: 'Open 9 holes in as few days as you can.', terms: ['Starts with a clubhouse and $9,000', '20 days at most'],
-    metric: 'days', marks: [15, 11, 8], done: (g) => g.openHoles.length >= 9, setup: (g) => { g.setUpNewCourse(); g.clubLevel = 1; g.cash = 9000; } },
+    metric: 'days', marks: [15, 11, 8], done: (g) => g.openHoles.length >= 9, setup: (g) => { oneHole(g); g.clubLevel = 1; g.cash = 9000; } },
   { id: 'members-only', title: 'Members Only', region: 'parkland', seed: 33190, days: 12,
     story: 'Six good holes, and nobody who calls them home.',
     aim: 'Win as many members as you can by the close of day 12.', terms: ['Six holes standing', 'Starts with $8,000', '12 days'],
@@ -77,7 +75,7 @@ export const CHALLENGES: ChallengeDef[] = [
   { id: 'the-architect', title: 'The Architect', region: 'coast', seed: 31415, days: 3,
     story: 'A blank stretch of coast, a fair budget, and a jury that has seen everything.',
     aim: 'Open at least 4 holes. The average hole quality at the close of day 3 is your score.', terms: ['Starts with $30,000', 'No hole to begin with but your own', '3 days'],
-    metric: 'quality', marks: [62, 70, 78], setup: (g) => { g.setUpNewCourse(); g.cash = 30000; } },
+    metric: 'quality', marks: [62, 70, 78], setup: (g) => { oneHole(g); g.cash = 30000; } },
   { id: 'gone-to-seed', title: 'Gone to Seed', region: 'parkland', seed: 14142, days: 14,
     story: 'Seven holes nobody has mown since the old owner left. Somewhere under there is a golf course.',
     aim: 'Reach a 2.5-star rating in as few days as you can.', terms: ['Seven ruined holes', 'Starts with $6,000', '14 days at most'],
@@ -86,7 +84,7 @@ export const CHALLENGES: ChallengeDef[] = [
   { id: 'desert-bloom', title: 'Desert Bloom', region: 'desert', seed: 16180, days: 16, startDay: 1,
     story: 'Turf where turf has no business being, for golfers who will pay anything to stand on it.',
     aim: 'Earn the most operating profit by the close of day 16.', terms: ['Starts with one hole and $12,000', 'Costly upkeep, high fees', '16 days'],
-    metric: 'profit', marks: [9000, 16000, 24000], setup: (g) => { g.setUpNewCourse(); g.cash = 12000; } },
+    metric: 'profit', marks: [9000, 16000, 24000], setup: (g) => { oneHole(g); g.cash = 12000; } },
   { id: 'name-in-lights', title: 'Name in Lights', region: 'plains', seed: 17320, days: 16,
     story: 'Nine holes and a tournament center with the paint still wet. Now make somebody come.',
     aim: 'Build the most prestige you can by the close of day 16. Tournaments and matches both count.', terms: ['Nine holes and a tournament center', 'Starts with $15,000', '16 days'],
@@ -102,7 +100,6 @@ const WEEK_KINDS: { metric: MetricId; title: string; aim: string; days: number; 
   { metric: 'profit', title: 'The Books', aim: 'Earn the most operating profit by the close of day 8.', days: 8, marks: (r) => { const k = r === 'mountain' ? 0.75 : r === 'desert' ? 0.8 : 1; return [Math.round(7000 * k / 500) * 500, Math.round(11000 * k / 500) * 500, Math.round(15000 * k / 500) * 500]; } },
   { metric: 'members', title: 'Full House', aim: 'Win as many members as you can by the close of day 9.', days: 9, marks: () => [6, 11, 16] },
   { metric: 'satisfaction', title: 'Happy Golfers', aim: 'Keep the highest average guest satisfaction through day 7.', days: 7, marks: () => [72, 79, 85] },
-  { metric: 'round', title: 'One Round', aim: 'Play one full round. Lowest score to par wins.', days: 99, marks: () => [6, 2, -1] },
 ];
 /** The challenge for a week: land, region, starting course and aim all follow from its date. */
 export function weeklyChallenge(week = weekOf()): ChallengeDef {
@@ -111,10 +108,10 @@ export function weeklyChallenge(week = weekOf()): ChallengeDef {
   const region = REGION_IDS[Math.floor(h(1) * REGION_IDS.length)], kind = WEEK_KINDS[Math.floor(h(2) * WEEK_KINDS.length)];
   const holes = 4 + Math.floor(h(3) * 3), pars = Array.from({ length: holes }, (_, i) => [4, 3, 5, 4, 3, 4][(i + Math.floor(h(4) * 6)) % 6]);
   return { id: `week-${week}`, title: `Course of the Week: ${kind.title}`, region, seed: Math.floor(h(5) * 900000) + 1000, days: kind.days, metric: kind.metric, marks: kind.marks(region), aim: kind.aim,
-    story: 'New land and new terms every Monday, the same for everyone who plays.', terms: [`${holes} holes standing`, 'Starts with $9,000', ...(kind.metric === 'round' ? ['One round'] : [`${kind.days} days`])], setup: course(pars, Math.floor(h(6) * 50) + 1, 9000, 1) };
+    story: 'New land and new terms every Monday, the same for everyone who plays.', terms: [`${holes} holes standing`, 'Starts with $9,000', `${kind.days} days`], setup: course(pars, Math.floor(h(6) * 50) + 1, 9000, 1) };
 }
 export const challengeById = (id: string): ChallengeDef | null => (id.startsWith('week-') ? weeklyChallenge(id.slice(5)) : CHALLENGES.find((c) => c.id === id) ?? null);
-export const lowerIsBetter = (m: MetricId) => m === 'days' || m === 'round';
+export const lowerIsBetter = (m: MetricId) => m === 'days';
 
 /** Where the player stands against the aim right now. Null when there is nothing to judge yet. */
 export function challengeValue(g: Game, c: ChallengeDef): number | null {
@@ -126,12 +123,10 @@ export function challengeValue(g: Game, c: ChallengeDef): number | null {
     case 'prestige': return Math.round(g.prestige);
     case 'stars': return g.stars;
     case 'days': return g.day - (c.startDay ?? 1) + 1;
-    case 'round': { const r = g.ownerRecords.find((x) => x.scores.length >= Math.min(3, g.openHoles.length)); return r ? r.scores.reduce((a, s) => a + s.strokes - s.par, 0) : null; }
   }
 }
 export function formatResult(m: MetricId, v: number): string {
   if (m === 'profit') return `${v < 0 ? '-' : ''}$${Math.abs(Math.round(v)).toLocaleString('en-US')}`;
-  if (m === 'round') return v === 0 ? 'Even par' : v > 0 ? `+${v}` : String(v);
   if (m === 'days') return `Day ${v}`;
   if (m === 'members') return `${v} member${v === 1 ? '' : 's'}`;
   if (m === 'stars') return `${v} stars`;
@@ -151,7 +146,7 @@ export function judgeChallenge(g: Game, dayClosed: boolean): boolean {
   if (!s || s.over) return false;
   const c = challengeById(s.id);
   if (!c) return false;
-  const reached = c.metric === 'days' ? !!c.done?.(g) : c.metric === 'round' ? challengeValue(g, c) !== null && !g.owner.active : false;
+  const reached = c.metric === 'days' ? !!c.done?.(g) : false;
   const last = dayClosed && g.day > c.days;
   if (!reached && !last) return false;
   let v = c.metric === 'days' && !reached ? null : challengeValue(g, c);

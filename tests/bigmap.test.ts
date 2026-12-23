@@ -4,7 +4,7 @@ import { CFG } from '../src/config';
 import { createWilderness, landmarksOf, placeClubhouse, suggestClubhouse } from '../src/wilderness';
 import { deserialize, serialize } from '../src/save';
 import { parcelCols, parcelRows } from '../src/terrain';
-import { setUpOpening } from '../src/opening';
+import { autoCourse } from '../src/layout';
 import { planNewHole } from '../src/editing';
 import { T, idx } from '../src/terrain';
 
@@ -30,8 +30,8 @@ describe('the bigger map and older saves', () => {
   });
   it('a save written in the old plain format (digit strings and a condition array) still loads', () => {
     const w = createWilderness(99, 'coast');
-    setUpOpening(w);
     const g = new Game(w, 3);
+    autoCourse(g, [4]);
     const d = JSON.parse(serialize(g));
     d.world.terrain = Array.from(g.world.terrain).join(''); delete d.world.terrainRle;
     d.world.tree = Array.from(g.world.tree).join(''); delete d.world.treeRle;
@@ -42,8 +42,8 @@ describe('the bigger map and older saves', () => {
   });
   it('the compact save is much smaller than the plain one, and round-trips the ground exactly', () => {
     const w = createWilderness(5, 'parkland');
-    setUpOpening(w);
     const g = new Game(w, 3);
+    autoCourse(g, [4]);
     const text = serialize(g);
     const plain = Array.from(g.world.terrain).join('').length + Array.from(g.world.tree).join('').length + JSON.stringify(Array.from(g.world.cond, (c) => Math.round(c * 10) / 10)).length;
     expect(text.length).toBeLessThan(plain * 0.6);

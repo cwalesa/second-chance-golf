@@ -2,7 +2,7 @@
 
 (Formerly Second Chance Golf. Storage keys, the app id and the deployment path keep their original names so existing saves keep working.)
 
-Pick a starting region, place a clubhouse and build a course across a 240×160 tile map. Run with `npm ci && npm run dev`; `npm test`; `npm run build` (static site in `dist/`, published to GitHub Pages from `main`).
+A golf course design game: pick a starting region, design holes on open land, place a clubhouse and run the club. You design and manage; the golfers are simulated and there is no playable golf. Run with `npm ci && npm run dev`; `npm test`; `npm run build` (static site in `dist/`, published to GitHub Pages from `main`).
 
 ## An iPhone game
 
@@ -25,7 +25,7 @@ Each new game begins on untouched land in one of five regions. All of the map is
 | Mountains | Hard | Rugged slopes, dense pines up to a bare treeline | Higher construction costs, strong seasons |
 | Desert | Very hard | Sparse scrub, sand wastes, a dry wash and oases | Highest green fees, higher turf upkeep and wear |
 
-The start screen also has a switch for the guided first-hole tutorial, which runs on your own course in whichever region you chose. Difficulty comes only from the existing regional modifiers in `src/progression.ts`; there is no irrigation, water budget or extra resource.
+The start screen also has a switch for the tutorial, which runs on your own course in whichever region you chose. It teaches hole design on three holes, a par 3, a par 4 with a dogleg and a par 5 with a bunker (these three are half price), then you place the clubhouse and open for business. Difficulty comes only from the existing regional modifiers in `src/progression.ts`; there is no irrigation, water budget or extra resource.
 
 ## Bigger map and navigation
 
@@ -48,7 +48,7 @@ The interface has four states so the course stays visible:
 - **Managing a hole (Holes):** a bottom sheet in portrait with a handle, the hole's name, and collapsed / half / full positions (drag the handle, tap it, or use ▴). Content scrolls on its own and never moves the map. **Edit hole** groups Move tee, Move cup, Dogleg, Rename and Remove; choosing one closes the sheet so you can see where to place. In landscape the same content is a narrow side panel.
 - **Tutorial:** one short instruction at a time, docked under the clock chip at the top, with a gold ring (or a glow on the map) on the exact thing to use. **Skip this step** appears on optional steps and **Exit tutorial** ends it at any time, keeping everything built.
 
-Touch: one finger drags the map; press-and-hold then drag paints; a tap paints one spot or drops a placement preview; two fingers pinch and never edit. Undo is always in the header.
+Touch: one finger always moves the map. To paint, switch **Move** to **Paint** first. To move a tee, green or bend, tap its pin, then drag it. Two fingers pinch and never edit. Undo is always in the header.
 
 ## Terrain
 
@@ -268,7 +268,6 @@ Each objective has a one-time cash reward. Claim it from **Journey**. Complete a
 - **Cart paths:** $8/tile before regional multipliers. Golfers walk 30% faster while on paths; the pathfinding system favors paths.
 - **Shot landings:** show the selected hole’s last sampled landing marks. Gold marks are normal outcomes; coral marks indicate water, trees, or out-of-bounds. At most 400 recent course-wide shots are retained.
 - **One-action green repair:** Course provides a priced repair proposal for the selected green, with confirmation.
-- **Owner practice:** Course → Play this hole / Play course. Tap the map to aim, select driver/iron/wedge/putter, then hit. Shot range depends on lie and region. Aim-at-pin assists on small screens. Ball flight, putting, penalties, stroke limits, and saved scorecards are included. Practice pauses guests and has no cash rewards or wear; it uses its own random stream.
 - **Camera:** overview, selected-hole focus, zoom, clickable minimap, and follow buttons in Guests.
 
 ## Guests and club management

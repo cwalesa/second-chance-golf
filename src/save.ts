@@ -57,7 +57,6 @@ export function serialize(g: Game): string {
     pendingRecap: g.pendingRecap,
     staff: g.staff,
     members: g.members,
-    ownerRecords: g.ownerRecords,
     stormDamage: g.stormDamage,
     requests: g.requests,
     fallen: g.fallen,
@@ -226,7 +225,6 @@ export function deserialize(text: string): LoadedSave | null {
       : { done: (d.stats?.rounds ?? 0) > 0, shown: (d.stats?.rounds ?? 0) > 0, result: null };
     g.staff = { ...g.staff, ...(d.staff ?? {}) };
     g.members = Array.isArray(d.members) ? d.members : [];
-    g.ownerRecords = Array.isArray(d.ownerRecords) ? d.ownerRecords : [];
     // what a storm left behind, so its repair prompts are still there after the game is closed and reopened
     g.stormDamage = d.stormDamage === true;
     g.requests = loadRequests(d.requests);

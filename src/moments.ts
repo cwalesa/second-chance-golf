@@ -9,7 +9,7 @@ export interface MomentState {
   /** The moment on screen right now, if any. Nothing else may start while one is. */
   open: MomentKind | null;
   pending: { round: boolean; goal: boolean; recap: boolean };
-  /** Something else owns the screen: the tutorial strip, a dialog, the menu, the intro, a practice round. */
+  /** Something else owns the screen: the tutorial strip, a dialog, the menu, the intro. */
   blocked: boolean;
   /** No edit, drag, placement or staged change is in progress. */
   calm: boolean;

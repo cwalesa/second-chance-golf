@@ -2,13 +2,13 @@ import type { Game } from './game';
 import type { Editor } from './input';
 import type { Renderer } from './render';
 import type { UI } from './ui';
-import { Pt, holePath, holeYards } from './terrain';
-import { lieAt } from './physics';
-import { CLUBS, ClubId } from './owner';
-import { OPENING } from './opening';
-import { tapWord } from './device';
-import { suggestFirstHole } from './wilderness';
+import { FAIRWAY_HALF, planNewHole, shapeBends } from './editing';
+import { suggestHole } from './layout';
+import { suggestClubhouse } from './wilderness';
+import { Hole, PAR_YARDS, Pt, T, holePathTiles, idx, inBounds, isOwned } from './terrain';
+import { tapWord, usesTouch } from './device';
 
+import { TUTORIAL_VERSION } from './tutorial-state';
 export { freshTutorial, TUTORIAL_VERSION } from './tutorial-state';
 export type { TutorialState } from './tutorial-state';
 
@@ -47,57 +47,186 @@ interface Step {
   skipTo?: string;
   /** Glowing suggestions on the map: where a clubhouse, a tee and a green might go, or rings around spots to aim at. */
   hint?: (c: Ctx) => { tee?: Pt; cup?: Pt; club?: Pt; marks?: { at: Pt; r: number; text: string }[] } | null;
-  /** The player is struggling: offer a Retry hole button that starts the hole again from the tee. */
-  retry?: (c: Ctx) => boolean;
-  /** The step's work has been undone (a hole removed, the test golfers gone): go back to this step. */
+  /** The step's work has been undone (a hole removed, say): go back to this step. */
   regressTo?: (c: Ctx) => string | null;
 }
 
 const PHASES = 6;
-const HOLE_MORE = 'Tap the glowing spots, or any open ground. Once the tee and green are down you can tap the T or G marker, then drag it, and pick par 3, 4 or 5. Nothing is charged until you tap Build.';
+type LessonPar = 3 | 4 | 5;
+const tap = () => tapWord();
 
-// ---- suggestions: helpful, never required ----
-/** The first hole the coach suggests, worked out once from the player's own clubhouse spot. */
-const holeSuggestion = (c: Ctx) => {
-  if (!('hole' in c.mark)) c.mark.hole = suggestFirstHole(c.g.world);
-  return c.mark.hole as { tee: Pt; cup: Pt } | null;
-};
-
+// ---- the three lessons: a par 3, a par 4 and a par 5 ----
+/** The hole this lesson asked for is on the course. A replay builds nothing, so there it never is. */
+const lessonHole = (c: Ctx, par: LessonPar): Hole | undefined => (c.g.tutorial.replay ? undefined : c.g.world.holes.find((h) => h.par === par));
+/** The sides a hole between these points could bend to, given the ground. */
+function bendSide(c: Ctx, tee: Pt, cup: Pt, par: number): 'left' | 'right' | null {
+  for (const side of ['right', 'left'] as const) {
+    const bends = shapeBends(c.g.world, tee, cup, side);
+    if (bends?.length && typeof planNewHole(c.g.world, c.g.nextHoleId(), tee, cup, { par, bends, fw: FAIRWAY_HALF.normal }) !== 'string') return side;
+  }
+  return null;
+}
+/** Where the coach suggests this lesson's hole goes: worked out once, a short walk from the last one. The par 4 needs room to bend. */
+function spots(c: Ctx, par: LessonPar): { tee: Pt; cup: Pt } | null {
+  const key = `spots${par}`;
+  if (!(key in c.mark)) {
+    const w = c.g.world, club = w.clubhouse || w.holes.length ? null : suggestClubhouse(w);
+    let got: { tee: Pt; cup: Pt } | null = null;
+    for (let seed = 0; seed < 6 && !got; seed++) {
+      const s = suggestHole(w, c.g.nextHoleId(), { par, straight: true, trees: 45, upright: c.r.ch > c.r.cw, seed, from: club ? { x: club.x + 4, y: club.y + 3 } : undefined });
+      if (s && (par !== 4 || seed === 5 || bendSide(c, s.tee, s.cup, 4))) got = { tee: s.tee, cup: s.cup };
+    }
+    c.mark[key] = got;
+  }
+  return c.mark[key] as { tee: Pt; cup: Pt } | null;
+}
 /**
- * How far the first hole has got: 0 nothing, 1 New hole picked, 2 tee down, 3 preview showing, 4 built.
+ * How far this lesson's hole has got: 0 nothing, 1 New hole picked, 2 tee down, 3 preview showing, 4 built.
  * It is read from the editor, so a player who wanders off and back sees the instruction for where they actually are.
  */
-const holeStage = (c: Ctx) => ((c.mark.holesAt !== undefined ? c.g.world.holes.length > (c.mark.holesAt as number) : c.g.world.holes.length > 1) ? 4 : c.e.proposal ? 3 : c.e.overlay.buildTee ? 2 : c.e.tool === 'build' ? 1 : 0);
-const holeText = (c: Ctx) => { const t = tapWord(); return [`Now build a second hole. ${t} New hole in the tray.`, `${t} the glowing spot to place the tee.`, `Now ${t.toLowerCase()} the glowing green spot.`, `Happy with the preview? ${t} Build.`, 'Your second hole is built.'][holeStage(c)]; };
-const holeTarget = (c: Ctx) => {
-  const s = holeStage(c);
-  return s === 0 ? ['#tools .ph-tools [data-tool="build"]', '#tools [data-tool="build"]'] : s === 3 ? ['#cfOk'] : [];
+const stage = (c: Ctx, par: LessonPar) => (lessonHole(c, par) && !c.e.proposal ? 4 : c.e.proposal?.newHole ? 3 : c.e.overlay.buildTee ? 2 : c.e.tool === 'build' ? 1 : 0);
+const LESSON: Record<LessonPar, { open: string; tee: string; green: string; more: string }> = {
+  3: {
+    open: 'First, a par 3: a short hole, reached in one shot.',
+    tee: 'where golfers start',
+    green: 'the green, where the flag stands',
+    more: 'Par is the number of shots a good golfer needs. A par 3 is one shot to the green and two putts, usually 80 to 230 yards. Use the glowing spots or any open ground you like. Holes are half price while you learn.',
+  },
+  4: {
+    open: 'Next, a par 4: a drive, then a shot to the green.',
+    tee: 'a short walk from your last green',
+    green: 'far enough for two shots',
+    more: 'Par 4s are 230 to 430 yards and make up most of a course. Starting each hole near the last green keeps the walk short for golfers.',
+  },
+  5: {
+    open: 'Last, a par 5: a long hole of three shots.',
+    tee: 'with plenty of land ahead of it',
+    green: 'a long way off',
+    more: 'Par 5s are 430 yards or more. Long holes cost more to build and keep up, but golfers love a chance to be bold. A course with all three pars is more interesting to play.',
+  },
+};
+/** The unbuilt hole's length against what its par usually is, when it is well outside it. */
+function lengthTip(c: Ctx, par: LessonPar): string {
+  const h = c.e.proposal?.newHole;
+  if (!h) return '';
+  const yards = Math.round(holePathTiles(h) * 10), [lo, hi] = PAR_YARDS[par];
+  return yards < lo ? `${yards} yards is short for a par ${par}. ${tap()} the G pin, then drag it further away.` : yards > hi ? `${yards} yards is long for a par ${par}. ${tap()} the G pin, then drag it closer.` : '';
+}
+const rating = (c: Ctx) => c.e.verdict()[0] ?? null;
+const lessonText = (c: Ctx, par: LessonPar): string => {
+  const t = tap(), L = LESSON[par], s = spots(c, par);
+  switch (stage(c, par)) {
+    case 0: return `${L.open} ${t} New hole.`;
+    case 1: return s ? `${t} the glowing spot for the tee, ${L.tee}.` : `${t} open ground for the tee, or choose Suggest a hole.`;
+    case 2: return s ? `Now ${t.toLowerCase()} the glowing spot for ${par === 3 ? L.green : `the green, ${L.green}`}.` : `Now ${t.toLowerCase()} where the green goes.`;
+    case 4: return `Your par ${par} is built.`;
+  }
+  if (c.e.par !== par) return `This lesson is a par ${par}. ${t} ${par} beside Par.`;
+  const long = lengthTip(c, par);
+  if (long) return long;
+  if (c.e.proposal!.cost > c.g.cash) return 'That costs more than you have. Clearing trees is dear: try open ground, or a narrower fairway.';
+  const v = rating(c), q = v ? `It rates ${v.after} out of 100. ` : '';
+  const end = c.g.tutorial.replay ? `Then ${t.toLowerCase()} Next.` : `Then ${t.toLowerCase()} Build.`;
+  if (v?.problem) return `${v.problem.split(/(?<=\.) /)[0]} Try moving a pin.`;
+  if (par === 3) return `${q}To adjust it, ${t.toLowerCase()} the G pin and drag. ${end}`;
+  if (par === 4) return `${q}Pick a fairway: wide is forgiving, narrow is a test. ${end}`;
+  return `${q}${tap()} ${c.g.tutorial.replay ? 'Next' : 'Build'} when you like it.`;
+};
+const lessonTarget = (c: Ctx, par: LessonPar): string[] => {
+  const s = stage(c, par);
+  if (s === 0) return ['#tools .ph-tools [data-tool="build"]', '#tools [data-tool="build"]'];
+  if (s !== 3) return [];
+  return c.e.par !== par ? [`#confirm [data-par="${par}"]`] : c.g.tutorial.replay || rating(c)?.problem ? [] : ['#cfOk'];
 };
 /** The tray must be up while the hole is being placed, including after a reload or a tap on Done. */
-const holeEnsure = (c: Ctx) => {
-  const st = holeStage(c);
+const lessonEnsure = (c: Ctx, par: LessonPar) => {
+  const st = stage(c, par);
   if (st >= 4) return;
-  const s = holeSuggestion(c);
+  const s = spots(c, par);
+  // the lesson's par is chosen for the player once; they can still change it
+  if (st >= 1 && !c.mark[`par${par}`]) { c.mark[`par${par}`] = true; if (st < 3) c.e.setNewPar(par); }
   if (c.ui.tab !== 'build') {
-    trayOpen(c, !c.mark.framed && s ? [s.tee, s.cup] : undefined);
-    c.mark.framed = true;
-  } else if (s && st >= 1 && st <= 2 && !c.e.proposal) {
+    trayOpen(c, !c.mark[`framed${par}`] && s && st < 3 ? [s.tee, s.cup] : undefined);
+    c.mark[`framed${par}`] = true;
+  } else if (s && (st === 1 || st === 2)) {
     // a glowing spot that has slid off screen (the player panned or zoomed) is brought back, once for each stage, before they need it
-    const key = `seen${st}`;
+    const key = `seen${par}${st}`;
     const spot = st === 1 ? s.tee : s.cup;
     const p = c.r.toScreen(spot.x + 0.5, spot.y + 0.5), ins = c.r.insets;
     const inside = p.x > ins.l + 24 && p.x < c.r.cw - ins.r - 24 && p.y > ins.t + 24 && p.y < c.r.ch - ins.b - 24;
-    if (!inside && !c.mark[key] && !c.r.cameraMoving && !c.e.interacting) { c.mark[key] = true; c.e.focusPoints([s.tee, s.cup]); }
+    const tries = (c.mark[key] as number) ?? 0;
+    if (!inside && tries < 2 && !c.r.cameraMoving && !c.e.interacting) {
+      c.mark[key] = tries + 1;
+      // both ends if they fit; a long hole on a small screen shows the end that is wanted now
+      if (tries || st === 2) c.e.focusPoint(spot, c.r.cam.zoom); else c.e.focusPoints([s.tee, s.cup]);
+    }
   }
 };
-const holeHint = (c: Ctx) => {
-  const s = holeSuggestion(c), st = holeStage(c);
-  if (!s || st > 2 || st === 0) return null;
+const lessonHint = (c: Ctx, par: LessonPar) => {
+  const s = spots(c, par), st = stage(c, par);
+  if (!s || (st !== 1 && st !== 2)) return null;
   return st === 1 ? { tee: s.tee } : { cup: s.cup };
 };
+/** The steps of one lesson: pick New hole, tee, green, then whatever this par teaches, then Build. */
+function lesson(par: LessonPar, phase: number, next: string): Step[] {
+  const base = { phase, more: LESSON[par].more, short: (c: Ctx) => lessonText(c, par), target: (c: Ctx) => lessonTarget(c, par), ensure: (c: Ctx) => lessonEnsure(c, par), hint: (c: Ctx) => lessonHint(c, par), skipTo: next };
+  const steps: Step[] = [
+    {
+      ...base,
+      id: `p${par}`,
+      check: (c) => stage(c, par) >= 1,
+      enter: (c) => {
+        c.g.exitDesign();
+        if (c.e.isPaint) c.e.setTool('pan');
+        const s = spots(c, par);
+        if (!lessonHole(c, par)) { trayOpen(c, s ? [s.tee, s.cup] : undefined); c.mark[`framed${par}`] = true; }
+      },
+    },
+    { ...base, id: `p${par}-tee`, check: (c) => stage(c, par) >= 2 },
+    { ...base, id: `p${par}-green`, check: (c) => stage(c, par) >= 3 },
+  ];
+  if (par === 4) steps.push({
+    ...base,
+    id: 'p4-shape',
+    more: 'A dogleg turns partway, so golfers choose between the safe way round and a bold cut across the corner. You can also tap a plus sign on the hole to add a bend, then tap the bend and drag it.',
+    short: (c) => (stage(c, 4) !== 3 || c.e.par !== 4 || lengthTip(c, 4) ? lessonText(c, 4) : `Straight holes get dull. Give this one a bend: ${tap().toLowerCase()} a dogleg beside Shape.`),
+    target: (c) => { if (stage(c, 4) !== 3 || c.e.par !== 4) return lessonTarget(c, 4); const h = c.e.proposal!.newHole!; return [`#confirm [data-shape="${bendSide(c, h.tee, h.cup, 4) ?? 'right'}"]`]; },
+    check: (c) => stage(c, 4) === 4 || (stage(c, 4) === 3 && c.e.par === 4 && c.e.shapingBends.length > 0),
+    skipTo: 'p4-build',
+  });
+  steps.push({
+    ...base,
+    id: `p${par}-build`,
+    check: (c) => stage(c, par) === 4,
+    // a replay looks but does not build: the preview is put away and the course stays as it was
+    manual: (c) => !!c.g.tutorial.replay && stage(c, par) === 3,
+    action: (c) => { c.e.discard(); return true; },
+  });
+  return steps;
+}
 
-const first = (c: Ctx) => c.g.world.holes[0];
-const closedHole = (c: Ctx) => c.g.world.holes.find((h) => !h.open);
+// ---- hazards: a little sand beside a green ----
+const greenHole = (c: Ctx): Hole | undefined => { const hs = c.g.world.holes; return [...hs].reverse().find((h) => h.par === 5) ?? hs[hs.length - 1]; };
+/** Open rough just off the green, clear of the line in: where the sand goes. */
+function sandSpot(c: Ctx): Pt | null {
+  if (!('sand' in c.mark)) {
+    const h = greenHole(c), w = c.g.world;
+    let best: Pt | null = null, score = -1;
+    if (h) for (let a = 0; a < 16; a++) {
+      const at = { x: h.cup.x + 0.5 + Math.cos((a / 8) * Math.PI) * 4.6, y: h.cup.y + 0.5 + Math.sin((a / 8) * Math.PI) * 4.6 };
+      let n = 0;
+      for (let y = Math.floor(at.y - 1); y <= at.y + 1; y++) for (let x = Math.floor(at.x - 1); x <= at.x + 1; x++) if (inBounds(w, x, y) && isOwned(w, x, y) && w.terrain[idx(w, x, y)] === T.ROUGH) n += w.tree[idx(w, x, y)] ? 0.7 : 1;
+      if (n > score) { score = n; best = at; }
+    }
+    c.mark.sand = best;
+  }
+  return c.mark.sand as Pt | null;
+}
+const sandCount = (c: Ctx) => { let n = 0; const t = c.g.world.terrain; for (let i = 0; i < t.length; i++) if (t[i] === T.BUNKER) n++; return n; };
+/** 0 pick Bunker, 1 switch Paint on (touch only), 2 draw, 3 drawn but not built, 4 built. */
+const sandStage = (c: Ctx) => (c.e.proposal ? 3 : (c.mark.sandAt as number) < sandCount(c) ? 4 : c.e.tool !== 'bunker' ? 0 : usesTouch() && !c.e.pen ? 1 : 2);
+
+// ---- shared ----
 const trayOpen = (c: Ctx, focus?: Pt[]) => {
   c.ui.tab = 'build';
   c.ui.traySet = 'course';
@@ -105,259 +234,82 @@ const trayOpen = (c: Ctx, focus?: Pt[]) => {
   c.ui.onInsets();
   if (focus) c.e.focusPoints(focus);
 };
-/** The Holes sheet at half height, on the given hole, so a button inside it is on screen. */
-const showHole = (c: Ctx, id: number | undefined) => {
-  if (id !== undefined && c.g.selectedHole !== id) c.e.selectHole(id);
-  if (c.ui.tab !== 'course') {
-    c.ui.tab = 'course';
-    if (c.ui.portraitSheet) c.ui.sheet = 'half';
-    c.ui.refresh(true);
-    c.ui.onInsets();
-  } else if (c.ui.portraitSheet && c.ui.sheet !== 'half') c.ui.setSheet('half');
-};
 const hideSheet = (c: Ctx) => {
   if (c.ui.tab !== 'none') { c.ui.tab = 'none'; c.ui.refresh(true); c.ui.onInsets(); }
 };
-/**
- * While a step asks for one button in the hole panel, the panel shows only the hole's summary and that button: no other
- * actions, no sections below. Cleared when the step ends. (The stylesheet does the hiding, keyed on body[data-tut-only].)
- */
-const only = (act: string | null) => {
-  const b = document.body;
-  if (act) { if (b.dataset.tutOnly !== act) b.dataset.tutOnly = act; } else if (b.dataset.tutOnly) delete b.dataset.tutOnly;
-};
-
-// ---- the opening round: helpers ----
-/** Instructions say Tap on a touch screen and Click with a mouse. */
-const tap = () => tapWord();
-const tapl = () => tapWord().toLowerCase();
-/** The hole the tutorial plays: the opening par 4 (hole 1), or the first hole an older course has. */
-const opening = (c: Ctx) => c.g.world.holes.find((h) => h.id === 1) ?? c.g.world.holes[0];
-const owner = (c: Ctx) => c.g.owner;
-const inRound = (c: Ctx) => { const h = opening(c); return !!h && c.g.owner.active && c.g.owner.holeId === h.id; };
-/** The landing area for the drive: along the route, about where a good drive finishes (the driver carries 25 tiles). */
-function zone(c: Ctx): { at: Pt; r: number } | null {
-  const h = opening(c);
-  if (!h) return null;
-  const path = holePath(h);
-  const total = path.reduce((s, p, i) => (i ? s + Math.hypot(p.x - path[i - 1].x, p.y - path[i - 1].y) : 0), 0);
-  let want = Math.min(OPENING.landingAt, total * 0.64);
-  for (let i = 1; i < path.length; i++) {
-    const seg = Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
-    if (want <= seg) return { at: { x: path[i - 1].x + ((path[i].x - path[i - 1].x) * want) / seg, y: path[i - 1].y + ((path[i].y - path[i - 1].y) * want) / seg }, r: OPENING.landingRadius };
-    want -= seg;
-  }
-  return { at: path[path.length - 1], r: OPENING.landingRadius };
-}
-const cupOf = (c: Ctx) => { const h = opening(c); return h ? { x: h.cup.x + 0.5, y: h.cup.y + 0.5 } : null; };
-const near = (a: Pt | null, b: Pt | null, r: number) => !!a && !!b && Math.hypot(a.x - b.x, a.y - b.y) <= r;
-/** One short line about where the last shot finished, from what actually happened. */
-function lastShot(c: Ctx): string {
-  const L = owner(c).landing;
-  if (!L) return '';
-  if (L.penalty) return `Into the water: one penalty stroke, and the ball is dropped. ${L.left} yd to go.`;
-  const where: Record<string, string> = { fairway: 'In the fairway', rough: 'In the light rough (it costs a little distance)', bunker: 'In the sand (it costs a little distance)', green: 'On the green', tee: 'Still near the tee' };
-  return `${where[L.lie] ?? 'Safe'}, ${L.left} yd from the pin.`;
-}
-/** Short of the target, help after a few extra shots: what to try, and that the hole can be started again. */
-function struggleTip(c: Ctx): string {
-  const o = owner(c), h = opening(c);
-  if (!h || o.strokes < h.par + 2) return '';
-  return ' Tip: aim at the middle of the green, and strike when the marker is centred. Or retry the hole.';
-}
-const struggling = (c: Ctx) => { const h = opening(c); return !!h && owner(c).strokes >= h.par + 2 && !owner(c).completed; };
-const clubName = (id: ClubId) => CLUBS[id].name;
-const HUD = (sel: string) => [`#owner-hud ${sel}`];
 
 /**
- * The tutorial: play the opening hole first (aim, swing, follow the ball, approach, putt), one action at a time, then build a
- * second hole and open for business with the game's own tools. Every step advances on what the player actually did.
+ * The tutorial: design a par 3, a par 4 and a par 5 on open land with the game's own tools, each adding one idea (placing a
+ * hole, shaping it, using hazards), then place the clubhouse and open. Every step advances on what the player actually did.
  * Time is held throughout: a new course is paused and closed until "Open for business".
  */
 export const STEPS: Step[] = [
   {
-    id: 'meet',
+    id: 'look',
     phase: 1,
-    more: 'Your ball starts on the tee box. The fairway is the short grass that leads to the green, where the flag marks the hole. Fewer shots is better: par is the number a good player takes.',
-    short: (c) => { const h = opening(c); return h ? `This is hole 1, a par 4 of ${holeYards(h)} yards. Get your ball from the tee into the hole in as few shots as you can.` : 'Your course needs a hole to play.'; },
-    enter: (c) => { hideSheet(c); c.e.setTool('inspect'); const h = opening(c); if (h) { c.e.selectHole(h.id); c.e.focusHole(); } },
-    hint: (c) => { const h = opening(c), z = zone(c); return h && z ? { marks: [{ at: { x: h.tee.x + 0.5, y: h.tee.y + 0.5 }, r: 1.6, text: 'Your ball: the tee' }, { at: z.at, r: z.r, text: 'Fairway' }, { at: { x: h.cup.x + 0.5, y: h.cup.y + 0.5 }, r: 2.6, text: 'Green and hole' }] } : null; },
-    manual: (c) => !!opening(c),
-    nextLabel: 'Play the hole',
-    action: (c) => { const h = opening(c); if (!h) return false; c.g.selectedHole = h.id; c.g.owner.start(c.g, false, true); c.e.focusHole(); return true; },
-  },
-  {
-    id: 'aim',
-    phase: 2,
-    more: 'The dashed line shows where the ball will go. A shot flies toward the spot you pick, as far as the club reaches. The Driver reaches about 250 yards, so aim at the wide part of the fairway rather than straight at the flag.',
-    short: (c) => {
-      const o = owner(c), z = zone(c);
-      if (o.aim && z && !near(o.landingPoint(c.g), z.at, z.r + 1.5)) return 'That would land outside the landing area. Aim at the highlighted fairway.';
-      return `${tap()} the highlighted fairway to aim your drive.`;
-    },
-    hint: (c) => { const z = zone(c); return z ? { marks: [{ at: z.at, r: z.r, text: 'Aim here' }] } : null; },
-    check: (c) => { const o = owner(c), z = zone(c); return inRound(c) && o.shots === 0 && !!z && near(o.landingPoint(c.g), z.at, z.r + 1.5); },
-    regressTo: (c) => (inRound(c) ? null : 'meet'),
-  },
-  {
-    id: 'swing',
-    phase: 3,
-    more: 'The swing has two taps. The first starts it; a marker then sweeps across the timing bar. The second strikes the ball.',
-    short: () => `The Driver is selected. ${tap()} Start swing.`,
-    target: () => HUD('[data-owner="hit"]'),
-    check: (c) => owner(c).swing.active || owner(c).shots > 0,
-    regressTo: (c) => { const o = owner(c), z = zone(c); return !inRound(c) ? 'meet' : o.shots === 0 && !(z && near(o.landingPoint(c.g), z.at, z.r + 1.5)) ? 'aim' : null; },
-  },
-  {
-    id: 'strike',
-    phase: 3,
-    more: 'Striking early pulls the ball left, late pushes it right. Strike in the middle of the bar for a straight shot.',
-    short: () => `Now ${tapl()} Strike as the marker crosses the centre line.`,
-    target: () => [...HUD('[data-owner="hit"]'), ...HUD('.swing-rail')],
-    check: (c) => owner(c).shots > 0,
-    regressTo: (c) => (!inRound(c) ? 'meet' : !owner(c).swing.active && owner(c).shots === 0 ? 'swing' : null),
-  },
-  {
-    id: 'flight',
-    phase: 3,
-    short: () => 'Watch the ball. The camera follows it.',
-    manual: false,
-    check: (c) => owner(c).shots > 0 && !owner(c).flight,
-    regressTo: (c) => (inRound(c) ? null : 'meet'),
-  },
-  {
-    id: 'sort',
-    phase: 4,
-    // where the round goes next depends on where the ball finished: in the hole, on the green, or still short of it
-    short: () => 'Lining up the next shot…',
-    manual: false,
-    regressTo: (c) => (!inRound(c) && !owner(c).completed ? 'meet' : owner(c).completed ? 'done' : lieAt(c.g.world, owner(c).ball.x, owner(c).ball.y).kind === 'green' ? 'putt-aim' : 'club2'),
-  },
-  {
-    id: 'club2',
-    phase: 4,
-    more: 'Each club button shows how far it reaches. Pick one that reaches the green: too little club leaves you short, and the Driver is hard to control this close.',
-    short: (c) => { const s = owner(c).suggestedClub(c.g); return `${lastShot(c)} Pick the ${clubName(s)}: it reaches about ${Math.round(CLUBS[s].reach * 10)} yd.${struggleTip(c)}`; },
-    target: (c) => HUD(`[data-club="${owner(c).suggestedClub(c.g)}"]`),
-    check: (c) => owner(c).club === owner(c).suggestedClub(c.g),
-    regressTo: (c) => (!inRound(c) ? 'meet' : lieAt(c.g.world, owner(c).ball.x, owner(c).ball.y).kind === 'green' ? 'putt-aim' : null),
-    retry: struggling,
-  },
-  {
-    id: 'aim2',
-    phase: 4,
-    more: 'Aim at the middle of the green rather than the flag: there is more room to land, and a bunker guards one side.',
-    short: (c) => (owner(c).aim && !near(owner(c).aim, cupOf(c), OPENING.green + 2) ? 'Aim at the green: the highlighted ring.' : `${tap()} the green to aim your approach.${struggleTip(c)}`),
-    hint: (c) => { const cp = cupOf(c); return cp ? { marks: [{ at: cp, r: OPENING.green, text: 'Green' }] } : null; },
-    check: (c) => near(owner(c).aim, cupOf(c), OPENING.green + 2),
-    enter: (c) => { c.mark.shotsAt = owner(c).shots; },
-    regressTo: (c) => (!inRound(c) ? 'meet' : owner(c).club !== owner(c).suggestedClub(c.g) && owner(c).suggestedClub(c.g) !== 'putter' ? 'club2' : null),
-    retry: struggling,
-  },
-  {
-    id: 'swing2',
-    phase: 4,
-    short: (c) => `${tap()} Start swing, then Strike on the centre line.${struggleTip(c)}`,
-    target: () => HUD('[data-owner="hit"]'),
-    enter: (c) => { c.mark.shotsAt = owner(c).shots; },
-    check: (c) => owner(c).shots > ((c.mark.shotsAt as number) ?? 0) && !owner(c).flight,
-    regressTo: (c) => (!inRound(c) ? 'meet' : !owner(c).flight && owner(c).shots === ((c.mark.shotsAt as number) ?? 0) && !near(owner(c).aim, cupOf(c), OPENING.green + 2) ? 'aim2' : null),
-    retry: struggling,
-  },
-  // after the approach: back to the sorting step, which sends the player on to the green or to another approach
-  { id: 'sort2', phase: 4, short: () => 'Lining up the next shot…', manual: false, regressTo: () => 'sort' },
-  {
-    id: 'putt-aim',
-    phase: 5,
-    more: 'Putts roll along the green. Aim right at the hole; the closer you are, the more often it drops.',
-    short: (c) => `${lastShot(c)} The Putter is selected for you on the green. ${tap()} the hole to aim your putt.${struggleTip(c)}`,
-    hint: (c) => { const cp = cupOf(c); return cp ? { marks: [{ at: cp, r: 0.8, text: 'The hole' }] } : null; },
-    check: (c) => near(owner(c).aim, cupOf(c), 0.8),
-    regressTo: (c) => (!inRound(c) && !owner(c).completed ? 'meet' : owner(c).completed ? 'done' : null),
-    retry: struggling,
-  },
-  {
-    id: 'putt',
-    phase: 5,
-    short: (c) => `Start the swing, then Strike. A centred strike holes more putts.${struggleTip(c)}`,
-    target: () => HUD('[data-owner="hit"]'),
-    enter: (c) => { c.mark.shotsAt = owner(c).shots; },
-    check: (c) => owner(c).shots > ((c.mark.shotsAt as number) ?? 0) && !owner(c).flight,
-    regressTo: (c) => (!inRound(c) && !owner(c).completed ? 'meet' : !owner(c).flight && owner(c).shots === ((c.mark.shotsAt as number) ?? 0) && !near(owner(c).aim, cupOf(c), 0.8) ? 'putt-aim' : null),
-    retry: struggling,
-  },
-  { id: 'sort3', phase: 5, short: () => 'Lining up the next shot…', manual: false, regressTo: () => 'sort' },
-  {
-    id: 'done',
-    phase: 6,
-    short: (c) => {
-      const o = owner(c), h = opening(c), s = o.scores[o.scores.length - 1];
-      const strokes = s?.strokes ?? o.strokes, par = h?.par ?? 4, d = strokes - par;
-      const word = d <= -2 ? 'an eagle' : d === -1 ? 'a birdie' : d === 0 ? 'par' : d === 1 ? 'a bogey' : `${d} over par`;
-      return `${strokes} shots on a par ${par}: ${word}. That is your first hole done!${c.g.tutorial.replay ? '' : ' Next, make the course ready for golfers.'}`;
-    },
+    more: 'One finger only ever moves the map, so looking around never changes anything. The + and − buttons zoom too. The dashed line marks the land you own; you can buy more later.',
+    short: () => (usesTouch() ? 'This land is yours to design. Drag to look around. Pinch to zoom in and out.' : 'This land is yours to design. Drag to look around. Scroll to zoom in and out.'),
+    enter: (c) => { hideSheet(c); c.e.setTool('inspect'); },
     manual: true,
-    nextLabel: 'Continue',
-    action: (c) => {
-      if (c.g.owner.active) c.g.owner.stop(c.g);
-      if (!c.mark.paid && !c.g.tutorial.replay && !c.g.campaign.claimed.includes('opening-round')) {
-        c.mark.paid = true;
-        c.g.campaign.claimed.push('opening-round');
-        c.g.earn('bonus', 400, 'Your first round on the opening hole');
-        c.g.cheer({ kind: 'request', title: 'First hole played', sub: 'A gift from the club to celebrate your first round.', reward: 400 });
-      }
-      c.e.focusHole();
-      return true;
-    },
+    nextLabel: 'Design your first hole',
   },
+  ...lesson(3, 2, 'p4'),
+  ...lesson(4, 3, 'p5'),
+  ...lesson(5, 4, 'sand'),
   {
-    id: 'newhole',
-    more: 'Tap the glowing spots, or any open ground on your land. Once the tee and green are down you can move either end and pick par 3, 4 or 5. Nothing is charged until you tap Build.',
-    phase: 6,
-    short: holeText,
+    id: 'sand',
+    phase: 4,
+    more: 'Hazards beside the way in make golfers think: play safe, or go for the flag. Sand, water and trees all work. Leave a clear route, because hazards right across a hole only frustrate people. Paint is a switch: while it is on one finger draws, and Move turns it off again.',
+    short: (c) => [
+      `Now make it interesting. ${tap()} Bunker to add some sand.`,
+      `${tap()} Paint, so one finger draws instead of moving the map.`,
+      'Draw a little sand beside the green, in the glowing ring.',
+      c.g.tutorial.replay ? 'Sand by the green makes golfers choose: safe, or bold.' : `Nice. Sand makes golfers choose: safe, or bold. ${tap()} Build to keep it.`,
+      'Your bunker is in.',
+    ][sandStage(c)],
     enter: (c) => {
-      c.mark.holesAt ??= c.g.world.holes.length;
-      c.e.setNewPar(3);
-      const s = holeSuggestion(c);
-      trayOpen(c, s ? [s.tee, s.cup] : undefined);
+      c.mark.sandAt = sandCount(c);
+      const h = greenHole(c), s = sandSpot(c);
+      if (!h || !s) return;
+      c.e.selectHole(h.id);
+      if (c.e.tool === 'build') c.e.setTool('pan');
+      trayOpen(c, [{ x: h.cup.x - 7, y: h.cup.y - 7 }, { x: h.cup.x + 7, y: h.cup.y + 7 }]);
     },
-    ensure: holeEnsure,
-    target: holeTarget,
-    hint: holeHint,
-    check: (c) => holeStage(c) >= 1,
-    skipTo: 'finish',
+    ensure: (c) => { if (greenHole(c) && c.ui.tab !== 'build') trayOpen(c); },
+    target: (c) => [['#tools .ph-tools [data-tool="bunker"]', '#tools [data-tool="bunker"]'], ['#brushbar [data-pen="1"]'], [], c.g.tutorial.replay ? [] : ['#cfOk'], []][sandStage(c)],
+    hint: (c) => { const s = sandSpot(c); return s && sandStage(c) < 3 ? { marks: [{ at: s, r: 1.7, text: 'Sand here' }] } : null; },
+    check: (c) => !greenHole(c) || sandStage(c) === 4,
+    manual: (c) => !!c.g.tutorial.replay && sandStage(c) === 3,
+    action: (c) => { c.e.discard(); return true; },
+    leave: (c) => { if (c.e.proposal) c.e.discard(); c.e.setTool('inspect'); },
+    skipTo: 'club',
   },
-  { id: 'tee', phase: 6, more: HOLE_MORE, short: holeText, ensure: holeEnsure, target: holeTarget, hint: holeHint, check: (c) => holeStage(c) >= 2, skipTo: 'finish' },
-  { id: 'green', phase: 6, more: HOLE_MORE, short: holeText, ensure: holeEnsure, target: holeTarget, hint: holeHint, check: (c) => holeStage(c) >= 3, skipTo: 'finish' },
-  { id: 'build', phase: 6, more: HOLE_MORE, short: holeText, ensure: holeEnsure, target: holeTarget, hint: holeHint, check: (c) => holeStage(c) >= 4 && !c.e.proposal, skipTo: 'finish' },
   {
-    id: 'open',
-    more: 'An open hole is ready for golfers. The business clock stays paused until you choose Open for business.',
-    phase: 6,
-    short: (c) => { const h = closedHole(c); return h ? `${tap()} Open hole to let golfers play ${h.name}.` : 'Your new hole is open.'; },
-    enter: (c) => { c.e.setTool('inspect'); c.g.exitDesign(); only('open'); showHole(c, (closedHole(c) ?? first(c))?.id); c.e.focusHole(); },
-    ensure: (c) => { const h = closedHole(c); if (h) showHole(c, h.id); },
-    leave: () => only(null),
-    target: () => ['[data-act="open"]'],
-    check: (c) => c.g.world.holes.length > 1 && c.g.world.holes.every((h) => h.open),
-    regressTo: (c) => (c.g.world.holes.length > 1 ? null : 'newhole'),
-    skipTo: 'finish',
+    id: 'club',
+    phase: 5,
+    more: 'Golfers arrive, pay and leave here, so a short walk to the first tee is best. An entrance road comes with it, and it is free. You can move the clubhouse later from the Buildings tray.',
+    short: (c) => {
+      const s = c.e.clubSpot;
+      return !c.e.placingClub ? 'Next, give your golfers a clubhouse.' : !s ? `Now your clubhouse. ${tap()} open ground near your first tee.` : s.problem ? s.problem : `Now your clubhouse. Here is a good spot; ${tap().toLowerCase()} elsewhere to move it, then ${tap().toLowerCase()} Build here.`;
+    },
+    enter: (c) => { hideSheet(c); c.e.startPlaceClub(); },
+    // put away by the player (a tool picked, Cancel tapped): a button brings it back
+    manual: (c) => !c.g.world.clubhouse && !c.e.placingClub && !c.e.proposal,
+    nextLabel: 'Place clubhouse',
+    action: (c) => { hideSheet(c); c.e.startPlaceClub(); return false; },
+    target: (c) => (c.e.clubSpot && !c.e.clubSpot.problem ? ['#clubOk'] : []),
+    check: (c) => !!c.g.world.clubhouse,
   },
   {
     id: 'finish',
-    more: 'Opening for business starts the clock. Guests arrive, pay green fees and play your open holes. You can pause or keep designing at any time.',
     phase: 6,
-    short: (c) => {
-      const h = closedHole(c);
-      return h ? `Building closes a hole. ${tap()} Open hole to reopen ${h.name}.` : 'Your course is ready. Open for business and welcome your first golfers.';
-    },
-    enter: (c) => { c.e.setTool('inspect'); c.g.exitDesign(); const h = closedHole(c); only(h ? 'open' : null); if (h) showHole(c, h.id); else hideSheet(c); },
-    ensure: (c) => { const h = closedHole(c); only(h ? 'open' : null); if (h) showHole(c, h.id); else if (c.ui.tab === 'course') hideSheet(c); },
-    leave: () => only(null),
-    target: (c) => (closedHole(c) ? ['[data-act="open"]'] : []),
-    manual: (c) => !closedHole(c),
+    more: 'Opening for business starts the clock. Guests arrive, pay green fees and play your holes. You can pause or keep designing at any time.',
+    short: (c) => (c.g.world.holes.length ? 'Your course is ready. Open for business and welcome your first golfers.' : 'Your course needs a hole before golfers can come.'),
+    enter: (c) => { c.e.setTool('inspect'); c.g.exitDesign(); hideSheet(c); },
+    manual: true,
     nextLabel: 'Open for business',
-    action: (c) => c.g.openForBusiness(),
+    regressTo: (c) => (!c.g.world.holes.length ? 'p3' : !c.g.world.clubhouse ? 'club' : null),
+    action: (c) => { c.g.openReadyHoles(); return c.g.openForBusiness(); },
   },
 ];
 
@@ -392,7 +344,6 @@ export class Tutorial {
       if (act === 'next') this.next();
       else if (act === 'skip') this.skip();
       else if (act === 'exit') this.exit();
-      else if (act === 'retry') this.retryHole();
       this.update(true);
       this.ui.onInsets();
     };
@@ -417,6 +368,8 @@ export class Tutorial {
   private goTo(i: number) {
     const cur = STEPS[this.g.tutorial.step];
     cur?.leave?.(this.ctx);
+    // a replay is only the lessons: it ends where the clubhouse would come
+    if (this.g.tutorial.replay && STEPS[i]?.id === 'club') i = STEPS.length;
     this.g.tutorial.step = i;
     this.stepAt = performance.now();
     this.expanded = false;
@@ -430,32 +383,19 @@ export class Tutorial {
     if (step.action && !step.action(this.ctx)) return;
     // opening for business is the end of the tutorial
     if (step.action && this.g.settings.open && !this.g.tutorial.replay) { this.finish(); return; }
-    // a replay ends once the opening hole has been played again
-    if (this.g.tutorial.replay && step.id === 'done') { this.finish(); this.g.notify('good', 'Tutorial replayed. Your course is just as you left it.'); return; }
     this.advance();
   }
   private skip() {
     const step = STEPS[this.g.tutorial.step];
     if (step?.skipTo) this.goTo(indexOf(step.skipTo));
   }
-  /** Start the opening hole again from the tee, keeping everything else: the player's way out of a bad hole. */
-  retryHole() {
-    const o = this.g.owner;
-    if (o.active) o.restartHole(this.g);
-    else { const h = opening(this.ctx); if (h) { this.g.selectedHole = h.id; o.start(this.g, false, true); } }
-    this.ctx.e.focusHole();
-    this.goTo(indexOf('aim'));
-  }
-  /** The practice panel's Retry hole was used during the round: back to aiming the drive. */
-  retried() {
-    if (!this.active) return;
-    const id = STEPS[this.g.tutorial.step]?.id ?? '';
-    if (['aim', 'swing', 'strike', 'flight', 'sort', 'club2', 'aim2', 'swing2', 'sort2', 'putt-aim', 'putt', 'sort3'].includes(id)) this.goTo(indexOf('aim'));
-  }
-  /** Replay from the menu: play the opening hole again with the coach. The course is untouched and nothing is paid twice. */
+  /** Time was running when the replay began, so it runs again afterwards. */
+  private wasRunning = false;
+  /** Replay from the menu: the three lessons again. On an open course nothing is built or charged; one that has not opened carries on for real. */
   replay() {
-    if (this.g.owner.active) this.g.owner.stop(this.g);
-    this.g.tutorial = { step: 0, done: false, v: this.g.tutorial.v ?? 3, replay: true };
+    if (this.ctx.e.proposal) this.ctx.e.discard();
+    this.wasRunning = this.g.businessRunning;
+    this.g.tutorial = { step: 0, done: false, v: this.g.tutorial.v ?? TUTORIAL_VERSION, replay: this.g.settings.open };
     this.entered = -1;
     this.ctx.mark = {};
     this.card.hidden = false;
@@ -466,11 +406,13 @@ export class Tutorial {
   /** Leave the walkthrough. The course stays exactly as it is, and the status bar offers Open for business. */
   exit() {
     STEPS[this.g.tutorial.step]?.leave?.(this.ctx);
-    if (this.g.owner.active && this.g.owner.guided) this.g.owner.stop(this.g);
+    if (this.ctx.e.siting) this.ctx.e.cancelClub();
+    if (this.g.tutorial.replay && this.ctx.e.proposal) this.ctx.e.discard();
     this.finish();
-    if (!this.g.settings.open) this.g.notify('info', this.g.world.clubhouse ? 'Tutorial closed. Finish your course, then tap Open for business at the top of the screen.' : 'Tutorial closed. Place your clubhouse to begin.');
+    if (!this.g.settings.open) this.g.notify('info', this.g.world.clubhouse ? 'Tutorial closed. Finish your course, then tap Open for business at the top of the screen.' : 'Tutorial closed. Design your holes, then tap Place clubhouse at the top of the screen.');
   }
   private finish() {
+    const replay = !!this.g.tutorial.replay;
     this.g.tutorial.done = true;
     this.g.tutorial.replay = false;
     this.g.dirtySave = true;
@@ -478,9 +420,18 @@ export class Tutorial {
     this.clearRing();
     this.ctx.e.overlay.hint = null;
     this.card.hidden = true;
-    document.body.classList.remove('coaching', 'tut-edit');
-    delete document.body.dataset.tutOnly;
+    document.body.classList.remove('coaching');
     document.documentElement.style.setProperty('--coach-h', '0px');
+    if (replay) {
+      // hand the course back just as it was, clock included
+      this.ctx.e.setTool('inspect');
+      this.g.exitDesign();
+      this.ui.tab = 'none';
+      if (this.wasRunning) this.g.resume();
+      this.wasRunning = false;
+      this.ui.refresh(true);
+      this.g.notify('good', 'Tutorial finished. Your course is just as you left it.');
+    }
     this.ui.onInsets();
   }
 
@@ -525,9 +476,8 @@ export class Tutorial {
     const manual = typeof step.manual === 'function' ? step.manual(this.ctx) : step.manual ?? !step.check;
     const text = step.short(this.ctx);
     // the strip's frame only changes when its controls do; the instruction itself is swapped in place, at once
-    const retry = !!step.retry?.(this.ctx);
     const first = t.step === 0;
-    const frame = `<div class="coach-strip ${manual && text.length > 70 ? 'stack' : ''}"><span class="coach-step" aria-label="Step ${step.phase} of ${PHASES}">${step.phase}/${PHASES}</span><p class="coach-short"></p>${retry ? '<button class="btn coach-retry" data-coach="retry">Retry hole</button>' : ''}${manual ? `<button class="btn primary coach-next" data-coach="next">${step.nextLabel ?? 'Next'}</button>` : ''}${step.skipTo ? '<button class="coach-x" data-coach="skip">Skip</button>' : ''}<button class="coach-more-btn" data-coach="more" aria-expanded="${this.expanded}" aria-label="${this.expanded ? 'Less help' : 'More help and options'}">${this.expanded ? '▴' : '▾'}</button></div>${first && !this.expanded ? '<div class="coach-foot coach-first"><button class="coach-x" data-coach="exit">Skip tutorial</button><span>Replay it any time from the menu.</span></div>' : ''}${this.expanded ? `<div class="coach-more"><p>${step.more ?? 'Follow the highlighted control or the glowing spot on the map.'}</p><div class="coach-foot">${step.skipTo ? '<button class="coach-x" data-coach="skip">Skip this step</button>' : ''}<button class="coach-x" data-coach="exit">Skip tutorial</button></div></div>` : ''}`;
+    const frame = `<div class="coach-strip ${manual && text.length > 70 ? 'stack' : ''}"><span class="coach-step" aria-label="Step ${step.phase} of ${PHASES}">${step.phase}/${PHASES}</span><p class="coach-short"></p>${manual ? `<button class="btn primary coach-next" data-coach="next">${step.nextLabel ?? 'Next'}</button>` : ''}${step.skipTo ? '<button class="coach-x" data-coach="skip">Skip</button>' : ''}<button class="coach-more-btn" data-coach="more" aria-expanded="${this.expanded}" aria-label="${this.expanded ? 'Less help' : 'More help and options'}">${this.expanded ? '▴' : '▾'}</button></div>${first && !this.expanded ? '<div class="coach-foot coach-first"><button class="coach-x" data-coach="exit">Skip tutorial</button><span>Replay it any time from the menu.</span></div>' : ''}${this.expanded ? `<div class="coach-more"><p>${step.more ?? 'Follow the highlighted control or the glowing spot on the map.'}</p><div class="coach-foot">${step.skipTo ? '<button class="coach-x" data-coach="skip">Skip this step</button>' : ''}<button class="coach-x" data-coach="exit">Skip tutorial</button></div></div>` : ''}`;
     if (force || entering || frame !== this.html) {
       this.html = frame;
       this.card.innerHTML = frame;

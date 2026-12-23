@@ -83,10 +83,10 @@ export function placeNear(g: Game, k: ItemKind, near?: { x: number; y: number })
  * dry ground and sure to open. Without a par it offers the one the course has least of. `tee` keeps a tee already placed.
  * Each `seed` gives another idea. Null when the land left has no room.
  */
-export function suggestHole(world: World, id: number, opts: { par?: number; tee?: Pt | null; fw?: number; seed?: number } = {}): { tee: Pt; cup: Pt; bends: Pt[] } | null {
+export function suggestHole(world: World, id: number, opts: { par?: number; tee?: Pt | null; fw?: number; seed?: number; /** no bends: a plain line from tee to green */ straight?: boolean; /** where to look from when there is no hole yet */ from?: Pt; /** how much trees in the way count: they cost money to clear */ trees?: number; /** prefer holes that run up the screen, so a long one fits a phone held upright */ upright?: boolean } = {}): { tee: Pt; cup: Pt; bends: Pt[] } | null {
   const rng = new Rng(9176 + (opts.seed ?? 0) * 7919 + id * 131);
   const holes = world.holes, club = world.clubhouse;
-  const from = holes.length ? holes[holes.length - 1].cup : club ? { x: club.x + 3, y: club.y + 3 } : { x: world.w / 2, y: world.h / 2 };
+  const from = holes.length ? holes[holes.length - 1].cup : club ? { x: club.x + 3, y: club.y + 3 } : opts.from ?? { x: world.w / 2, y: world.h / 2 };
   const have = (n: number) => holes.filter((h) => h.par === n).length;
   // a balanced card is mostly par 4s, with a par 3 and a par 5 for every two of them
   const par = opts.par ?? [4, 3, 5].sort((a, b) => have(a) / (a === 4 ? 2 : 1) - have(b) / (b === 4 ? 2 : 1))[0];
@@ -99,7 +99,7 @@ export function suggestHole(world: World, id: number, opts: { par?: number; tee?
     const L = lo + rng.next() * (hi - lo), a = rng.next() * Math.PI * 2;
     const cup = { x: Math.round(tee.x + Math.cos(a) * L), y: Math.round(tee.y + Math.sin(a) * L) };
     if (endpointProblem(world, tee, 'tee') || endpointProblem(world, cup, 'green')) continue;
-    const bends = par === 3 ? [] : shapeBends(world, tee, cup, (['straight', 'left', 'right', 's'] as const)[Math.floor(rng.next() * (par === 5 ? 4 : 3))]);
+    const bends = par === 3 || opts.straight ? [] : shapeBends(world, tee, cup, (['straight', 'left', 'right', 's'] as const)[Math.floor(rng.next() * (par === 5 ? 4 : 3))]);
     if (!bends) continue;
     const route = [tee, ...bends, cup].map(center);
     // walk the route: other holes, water, buildings and wild land all count against it; trees only a little
@@ -119,7 +119,9 @@ export function suggestHole(world: World, id: number, opts: { par?: number; tee?
     }
     if (club && polyDist(club.x + 4, club.y + 3, route).d < 9) bad += 4;
     const walk = Math.hypot(tee.x - from.x, tee.y - from.y);
-    found.push({ tee, cup, bends, score: bad * 12 + wet * 5 + (trees / n) * 6 + walk * 0.5 + rng.next() * 6 });
+    // across the screen runs x - y; a hole of any length fits when that stays small
+    const across = opts.upright ? Math.max(0, Math.abs(cup.x - cup.y - tee.x + tee.y) - 16) * 1.5 : 0;
+    found.push({ tee, cup, bends, score: bad * 12 + wet * 5 + (trees / n) * (opts.trees ?? 6) + walk * 0.5 + across + rng.next() * 6 });
   }
   found.sort((a, b) => a.score - b.score);
   for (const f of found.slice(0, 10)) {

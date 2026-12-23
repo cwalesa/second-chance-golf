@@ -367,6 +367,8 @@ const FIRST_NAMES = ['Willow Bend', 'Mossy Hollow', 'Quiet Water'];
 export const holeNameFor = (n: number) => (n < 4 ? FIRST_NAMES[n - 1] : HOLE_NAMES[(n - 4) % HOLE_NAMES.length]) ?? `Hole ${n}`;
 
 export interface NewHoleOpts {
+  /** share of the full price charged: the tutorial's holes are half price */
+  rate?: number;
   /** The par the player chose. When absent it follows the length. */
   par?: number;
   /** Optional turning points, in playing order. */
@@ -422,7 +424,7 @@ export function planNewHole(world: World, id: number, tee: Pt, cup: Pt, opts: Ne
   for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) set(tee.x + dx, tee.y + dy, T.TEE, true);
   for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) if (Math.hypot(dx, dy) <= 2.6) set(cup.x + dx, cup.y + dy, T.GREEN, true);
   const list = [...tiles.values()].filter((e) => e.before.t !== e.after.t || e.before.tr !== e.after.tr || Math.abs(e.before.c - e.after.c) > 0.01);
-  const cost = Math.ceil(CFG.costs.newHole * COST_MULT + list.reduce((sum, e) => sum + e.cost, 0));
+  const cost = Math.ceil((CFG.costs.newHole * COST_MULT + list.reduce((sum, e) => sum + e.cost, 0)) * (opts.rate ?? 1));
   return { tool: 'inspect', label: `Build hole ${id}, ${hole.name}`, tiles: list, cost, newHole: hole, notes: routeNotes(world, hole, path) };
 }
 

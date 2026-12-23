@@ -91,30 +91,12 @@ describe('staff, practice, and persistent progress', () => {
   it('cannot hire staff with insufficient cash', () => {
     const g = new Game(createTestCourse()); g.cash = 0; g.hire('gardener'); expect(g.staff.gardener).toBe(false);
   });
-  it('a practice shot animates, increments strokes, and never earns guest money', () => {
-    const g = new Game(createTestCourse()); const cash = g.cash, rng = g.rng.state;
-    g.owner.start(g); g.owner.hit(g); g.owner.hit(g);
-    expect(g.owner.strokes).toBeGreaterThanOrEqual(1);
-    expect(g.owner.strokes).toBeLessThanOrEqual(2); // includes any penalty; second click cannot hit mid-flight
-    expect(g.owner.flight).not.toBeNull();
-    g.owner.update(g, 2);
-    expect(g.owner.flight).toBeNull();
-    expect(g.cash).toBe(cash); expect(g.stats.rounds).toBe(0); expect(g.rng.state).toBe(rng);
-  });
-  it('finishes a practice hole at the stroke cap and retains the scorecard', () => {
-    const g = new Game(createTestCourse()); g.owner.start(g); g.owner.strokes = g.hole(1).par + 4;
-    g.owner.hit(g); g.owner.update(g, 2);
-    expect(g.owner.completed).toBe(true);
-    g.owner.next(g);
-    expect(g.owner.active).toBe(false);
-    expect(g.ownerRecords.length).toBe(1);
-  });
-  it('preserves campaign, staff, members and scorecards on save, and migrates old saves', () => {
+  it('preserves campaign, staff, and members on save, and migrates old saves', () => {
     const g = new Game(createTestCourse()); g.campaign.stage = 2; g.campaign.medals = 8; g.hire('host');
     g.members.push({ name: 'Dana W.', type: 'regular', visits: 3, happiness: 88, joined: 1 });
     const saved = serialize(g), loaded = deserialize(saved)!.game;
     expect(loaded.campaign).toEqual(g.campaign); expect(loaded.staff).toEqual(g.staff); expect(loaded.members).toEqual(g.members);
-    const old = JSON.parse(saved); delete old.campaign; delete old.staff; delete old.members; delete old.ownerRecords;
+    const old = JSON.parse(saved); delete old.campaign; delete old.staff; delete old.members;
     const legacy = deserialize(JSON.stringify(old))!.game;
     expect(legacy.campaign.stage).toBe(0); expect(legacy.members).toEqual([]); expect(legacy.staff.host).toBe(false);
   });
