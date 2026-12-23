@@ -8,6 +8,7 @@ module.exports = async ({ browser, base, freshCourse, touch, ok, tileXY, withClu
   const spots = await g(() => {
     const s = window.scg, w = s.game.world, c = w.clubhouse;
     s.game.cash = 100000;
+    w.holes = []; w.zone.fill(0); // on some land the opening hole runs through this meadow or the turned clubhouse's lawn
     const clear = (x0, y0, x1, y1) => { for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y * w.w + x; if (w.terrain[i] === 1 || w.terrain[i] === 0 || w.terrain[i] === 5) w.terrain[i] = 0; w.tree[i] = 0; w.dirty.add(i); } };
     const a = { x: c.x + 2, y: c.y + 14 }, b = { x: c.x + 12, y: c.y + 14 };
     clear(a.x - 2, a.y - 2, a.x + 20, a.y + 8); w.lots = {}; w.version++;

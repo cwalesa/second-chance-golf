@@ -21,16 +21,21 @@ export interface Preview {
   limited: boolean;
 }
 
-type Mode = 'draw' | 'none' | 'pan' | 'inspect' | 'paint' | 'place' | 'pinch' | 'hold' | 'handle';
+type Mode = 'none' | 'pan' | 'inspect' | 'paint' | 'place' | 'pinch' | 'hold' | 'handle';
 
 /** Touch gestures: a finger must stay within SLOP pixels to count as a tap or a hold. */
 const SLOP = 10;
-/** With a brush in hand one finger paints at once; this short wait only lets a second finger land first, for a pinch. */
-export const PAINT_WAIT_MS = 90;
+/** With painting switched on, a finger rests this long before the brush starts, so a second finger can land first for a pinch. */
+export const PAINT_WAIT_MS = 180;
 /** A second finger landing this long after a stroke began keeps the stroke; sooner, it was the start of a pinch and is taken back. */
 const KEEP_STROKE_MS = 350;
-/** How far above the fingertip a held pin rides on touch screens, in pixels. */
-const BEND_LIFT = 52;
+/** On touch a pin moves less than the finger does, so it can be set down exactly. */
+const PIN_GAIN = 0.65;
+/** Pinching zooms a little less than the fingers spread: 1 would follow them exactly. */
+const PINCH_GAIN = 0.75;
+/** The fastest a flicked map may drift, in pixels per millisecond, and how much of that is left after a second. */
+const GLIDE_MAX = 0.5, GLIDE_KEEP = 0.0004;
+type PinRef = { kind: 'tee' | 'cup' | 'bend' | 'mid'; i: number };
 
 /** Everything not yet built, so a step can be taken back or done again. */
 interface Snap {
@@ -199,12 +204,12 @@ export class Editor {
   private panVy = 0;
   private panT = 0;
   private glide = 0;
-  /** Two fingers tapped together take the last step back. */
-  private twoTap = { t: 0, moved: false };
   private lastTap = { t: 0, x: 0, y: 0 };
-  /** Let the map keep drifting after a flick, slowing to a stop. */
+  /** Let the map drift a little after a flick. While designing it stops exactly where the finger leaves it. */
   private startGlide() {
     cancelAnimationFrame(this.glide);
+    const v = Math.hypot(this.panVx, this.panVy), cap = Math.min(1, GLIDE_MAX / (v || 1));
+    this.panVx *= cap; this.panVy *= cap;
     let last = performance.now();
     const step = (now: number) => {
       const dt = Math.min(40, now - last);
@@ -212,7 +217,7 @@ export class Editor {
       this.r.cam.x -= (this.panVx * dt) / this.r.cam.zoom;
       this.r.cam.y -= (this.panVy * dt) / this.r.cam.zoom;
       this.r.clampCam(this.game.world);
-      const f = Math.pow(0.0025, dt / 1000);
+      const f = Math.pow(GLIDE_KEEP, dt / 1000);
       this.panVx *= f;
       this.panVy *= f;
       if (Math.hypot(this.panVx, this.panVy) > 0.02) this.glide = requestAnimationFrame(step);
@@ -306,7 +311,8 @@ export class Editor {
     const spanX = Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x)) + 240;
     const spanY = Math.max(...points.map((p) => p.y)) - Math.min(...points.map((p) => p.y)) + 130;
     // never so far out that the ground switches to the flat overview while building
-    const zoom = Math.max(Renderer.OVERVIEW_ZOOM + 0.01, Math.min(maxZoom, width / spanX, Math.max(120, height) / spanY));
+    // (unless the player is already further out than that)
+    const zoom = Math.max(Math.min(Renderer.OVERVIEW_ZOOM + 0.01, maxZoom), Math.min(maxZoom, width / spanX, Math.max(120, height) / spanY));
 // the middle of what is seen, not of the map square: across the screen runs x - y, down it x + y
     const mid = (v: number[]) => (Math.min(...v) + Math.max(...v)) / 2;
     const across = mid(pts.map((p) => p.x - p.y)), down = mid(pts.map((p) => p.x + p.y));
@@ -329,12 +335,29 @@ export class Editor {
     if (t !== 'build') { this.buildTee = null; this.buildCup = null; this.newBends = []; this.overlay.buildTee = null; this.overlay.buildLine = null; this.overlay.exclude = null; this.moveEnd = null; }
     else if (!this.buildTee) this.overlay.exclude = exclusionZones(this.game.world, 'tee');
     this.selBend = -1;
+    this.held = null;
+    if (!PAINT_TOOLS.includes(t)) this.pen = false;
     this.tool = t;
     this.game.settings.tool = t;
     this.overlay.tool = t;
     this.updateHover();
     this.onChange();
     if (t === 'bend') this.keepInView(this.routePoints()); // the hole to shape comes to the player
+  }
+  /** On touch, painting is a switch: until it is on, one finger only ever moves the map. */
+  pen = false;
+  setPen(on: boolean) {
+    this.cancelStroke();
+    this.pen = on && this.isPaint;
+    this.onChange();
+  }
+  /** The pin picked up with a tap. Only this one can be dragged by touch; the rest of the map moves the view. */
+  held: PinRef | null = null;
+  /** Zoom one step in or out around the middle of the free map area. */
+  zoomStep(factor: number) {
+    const r = this.r, ins = r.insets;
+    const c = r.toWorld((ins.l + r.cw - ins.r) / 2, (ins.t + r.ch - ins.b) / 2);
+    r.focus(c.x, c.y, r.cam.zoom * factor, this.game.world);
   }
   setBrush(b: number) {
     this.brush = b;
@@ -410,6 +433,8 @@ export class Editor {
     this.buildCup = null;
     this.newBends = [];
     this.selBend = -1;
+    this.held = null;
+    this.pen = false;
     this.moveEnd = null;
     this.overlay.buildTee = null;
     this.overlay.buildLine = null;
@@ -437,6 +462,7 @@ export class Editor {
     this.newPar = s.par; this.parAuto = s.auto; this.newFw = s.fw;
     this.restoreRoute(s);
     this.selBend = -1;
+    this.held = null;
     this.moveEnd = null;
     this.overlay.buildTee = this.buildTee;
     if (this.tool === 'build') this.overlay.exclude = this.pending ? null : exclusionZones(this.game.world, this.buildTee ? 'green' : 'tee');
@@ -564,7 +590,7 @@ export class Editor {
       par: this.pending?.hole?.after.par ?? this.pending?.newHole?.par ?? c.hole?.par ?? this.newPar,
       cost: this.pending?.cost ?? 0,
       legs: stats.legs, total: stats.total,
-      selected: this.selBend, mids: this.mids(c),
+      selected: this.selBend, held: this.held, mids: this.mids(c),
       drag: d ? { kind: d.kind, i: d.i, engaged: d.engaged, tip: d.tip, tile: d.tile, problem: d.problem, attempt: d.attempt, touch: d.touch, since: d.t0 } : null,
       settle: this.settle,
     };
@@ -632,14 +658,12 @@ export class Editor {
     this.dragRaf = requestAnimationFrame(tick);
   }
   private dragRaf = 0;
-  /** Where the pin tip is for the finger's position: it keeps the offset it was grabbed with, and on touch rises above the fingertip so it stays in view. */
+  /** Where the pin tip is for the finger's position: it keeps the offset it was grabbed with, and on touch moves slower than the finger. */
   private retarget() {
     const d = this.drag;
     if (!d || !d.engaged) return;
-    // on touch the pin rises above the fingertip once the finger starts to move; just holding changes nothing
-    const k = !d.touch || !d.moved ? 0 : Renderer.reducedMotion ? 1 : Math.min(1, (performance.now() - d.moveAt) / 160);
-    const lift = BEND_LIFT * (k * k * (3 - 2 * k));
-    d.tip = this.r.toWorld(d.ptr.x + d.grabOff.x, d.ptr.y + d.grabOff.y - lift);
+    const k = d.touch ? PIN_GAIN : 1;
+    d.tip = this.r.toWorld(this.start.x + (d.ptr.x - this.start.x) * k + d.grabOff.x, this.start.y + (d.ptr.y - this.start.y) * k + d.grabOff.y);
     d.cur = { x: Math.floor(d.tip.x), y: Math.floor(d.tip.y) };
   }
   /** Check the tile under the pin tip, once per frame and only when it changed. A bad spot is shown, not refused silently. */
@@ -685,7 +709,7 @@ export class Editor {
     const vx = Math.min(1, depth(this.r.cw - q.x, ins.r)) - Math.min(1, depth(q.x, ins.l));
     const vy = Math.min(1, depth(this.r.ch - q.y, ins.b)) - Math.min(1, depth(q.y, ins.t));
     if (!vx && !vy) return;
-    const speed = 340; // px per second right at the edge
+    const speed = 170; // px per second right at the edge
     this.r.cancelCamera();
     cancelAnimationFrame(this.glide);
     this.r.cam.x += (vx * speed * dt) / this.r.cam.zoom;
@@ -743,6 +767,7 @@ export class Editor {
     if (why) { this.game.notify('bad', why); return; }
     this.mark(s);
     this.selBend = i;
+    this.held = { kind: 'bend', i };
     this.r.pulse(t.x + 0.5, t.y + 0.5);
     this.onChange();
   }
@@ -753,6 +778,7 @@ export class Editor {
     // another hole's ground: shape that one instead, unless this one has unbuilt changes
     const w = this.game.world, z = w.zone[idx(w, t.x, t.y)];
     if (c.hole && z && z !== c.hole.id && !this.pending) { this.selectHole(z); this.r.pulse(t.x + 0.5, t.y + 0.5); this.keepInView(this.routePoints()); return true; }
+    this.held = null;
     this.selBend = -1;
     this.onChange();
     return true;
@@ -775,7 +801,7 @@ export class Editor {
         const g = this.r.pinGeom({ x: q.x + 0.5, y: q.y + 0.5 });
         return g.base.x < ins.l + 14 || g.base.x > this.r.cw - ins.r - 14 || g.head.y - g.r < ins.t || g.base.y > this.r.ch - ins.b - 6;
       });
-      if (hidden && (this.shaping || this.buildTee)) this.focusPoints(pts, Math.min(0.95, Math.max(0.45, this.r.cam.zoom)));
+      if (hidden && (this.shaping || this.buildTee)) this.focusPoints(pts, Math.min(0.95, this.r.cam.zoom));
     }, 280);
   }
   /** The build bar has just risen over the last stroke: lift the map by exactly that much. Otherwise the map is the player's to move. */
@@ -801,6 +827,7 @@ export class Editor {
     if (fail) { this.game.notify('bad', fail); return; }
     this.mark(s);
     this.selBend = r.index;
+    this.held = { kind: 'bend', i: r.index };
     const p = r.bends[r.index];
     this.r.pulse(p.x + 0.5, p.y + 0.5);
     this.keepInView([c.tee, ...r.bends, c.cup]);
@@ -814,6 +841,7 @@ export class Editor {
     const fail = this.applyBends(removeBendAt(c.bends, this.selBend));
     if (fail) { this.game.notify('bad', fail); return; }
     this.mark(s);
+    this.held = null;
     this.selBend = -1;
     this.onChange();
   }
@@ -831,6 +859,7 @@ export class Editor {
     if (why) { this.buildTee = was.tee; this.buildCup = was.cup; this.newBends = was.bends; this.game.notify('bad', why); return; }
     this.mark(s);
     this.overlay.exclude = null;
+    this.held = null;
     this.selBend = -1;
     this.focusPoints([f.tee, ...f.bends, f.cup]);
     this.onChange();
@@ -846,6 +875,7 @@ export class Editor {
     const fail = this.applyBends(bends);
     if (fail) { this.game.notify('bad', fail); return; }
     this.mark(s);
+    this.held = null;
     this.selBend = -1;
     this.keepInView(this.routePoints());
     this.onChange();
@@ -909,7 +939,7 @@ export class Editor {
   }
   /** Choose which hole the hole tools work on; unbuilt placements belonged to the old one. */
   selectHole(id: number) {
-    if (this.game.selectedHole !== id) { this.abortDrag(); if (this.pending) { this.clearPending(); this.steps = []; this.undone = []; } this.selBend = -1; }
+    if (this.game.selectedHole !== id) { this.abortDrag(); if (this.pending) { this.clearPending(); this.steps = []; this.undone = []; } this.selBend = -1; this.held = null; }
     this.game.selectedHole = id;
     this.onChange();
   }
@@ -941,7 +971,6 @@ export class Editor {
     this.before = null;
     this.overlay.ring = null;
     this.overlay.loupe = null;
-    if (this.mode === 'draw') { this.overlay.buildLine = null; this.mode = 'none'; }
     this.strokeUndo.clear();
     this.limited = false;
     this.syncStagedOverlay();
@@ -974,7 +1003,6 @@ export class Editor {
       if (this.mode === 'paint' && performance.now() - this.strokeAt > KEEP_STROKE_MS) { this.endStroke(); this.mode = 'none'; }
       this.cancelStroke();
       this.clearHover();
-      if (this.mode !== 'pinch') this.twoTap = { t: performance.now(), moved: false };
       this.mode = 'pinch';
       const [a, b] = [...this.pointers.values()];
       this.pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
@@ -988,7 +1016,9 @@ export class Editor {
     if (this.game.owner.active) { this.mode = 'inspect'; return; }
     this.game.followGolfer = 0;
     const handle = this.handleAt(p);
-    if (handle && !(e.button === 1 || e.button === 2 || this.space)) {
+    this.pressed = null;
+    if (handle && this.touch && !(this.held?.kind === handle.kind && this.held.i === handle.i)) this.pressed = handle; // a tap picks it up; a drag still moves the map
+    else if (handle && !(e.button === 1 || e.button === 2 || this.space)) {
       this.mode = 'handle';
       this.beginDrag(p, handle, this.touch);
       return;
@@ -1006,10 +1036,10 @@ export class Editor {
     }
     if (this.tool === 'inspect' || this.placingClub) this.mode = 'inspect';
     else if (this.touch && (this.isPaint || this.isPlacement || this.tool === 'land' || this.tool === 'decor')) {
-      // Touch: with a tool in hand one finger works and two fingers move the map.
+      // Touch: a tap uses the tool and a drag moves the map. Only the Paint switch lets a drag change the ground.
       this.mode = 'hold';
       this.hover = this.tileAt(p);
-      if (this.isPaint) {
+      if (this.isPaint && this.pen) {
         this.holdTimer = window.setTimeout(() => {
           this.holdTimer = null;
           if (this.mode === 'hold' && this.pointers.size === 1) this.startStroke(this.start);
@@ -1023,6 +1053,8 @@ export class Editor {
     }
   }
 
+  /** An idle pin or plus sign the finger landed on. */
+  private pressed: (PinRef & { tile: Pt }) | null = null;
   private before: Snap | null = null;
   private strokeAt = 0;
   private startStroke(p: Pt) {
@@ -1062,13 +1094,10 @@ export class Editor {
       const d = Math.hypot(a.x - b.x, a.y - b.y);
       const cx = (a.x + b.x) / 2;
       const cy = (a.y + b.y) / 2;
-      if (Math.hypot(cx - this.pinch.cx, cy - this.pinch.cy) > 5 || Math.abs(d - this.pinch.dist) > 8) this.twoTap.moved = true;
-      if (!this.twoTap.moved && performance.now() - this.twoTap.t < 200) return;
-      this.twoTap.moved = true;
       this.r.cancelCamera();
       this.r.cam.x -= (cx - this.pinch.cx) / this.r.cam.zoom;
       this.r.cam.y -= (cy - this.pinch.cy) / this.r.cam.zoom;
-      if (this.pinch.dist > 0) this.r.zoomAt(cx, cy, d / this.pinch.dist, this.game.world);
+      if (this.pinch.dist > 0) this.r.zoomAt(cx, cy, Math.pow(d / this.pinch.dist, PINCH_GAIN), this.game.world);
       this.r.clampCam(this.game.world);
       this.pinch = { dist: d, cx, cy };
       return;
@@ -1087,19 +1116,20 @@ export class Editor {
     const far = Math.hypot(p.x - this.start.x, p.y - this.start.y) > SLOP;
     if (this.mode === 'hold' && far) {
       this.stopHold();
-      if (this.isPaint) this.startStroke(this.start);
-      else if (this.tool === 'build' && !this.pending && !this.moveEnd) { if (!this.startDraw()) this.mode = 'pan'; }
+      if (this.isPaint && this.pen) this.startStroke(this.start);
       else {
         this.mode = 'pan';
+        this.lastPan = p; // the map starts from here, without a jump
         this.overlay.hoverTiles = [];
         this.preview = null;
         this.onChange();
       }
     }
-    if (this.mode === 'draw') { this.drawTo(p); return; }
     if (this.mode === 'hold') return;
-    if (this.mode === 'pan' || (this.mode === 'inspect' && Math.hypot(p.x - this.start.x, p.y - this.start.y) > 6)) {
+    if (this.mode === 'pan' && this.touch && !this.moved && !far && !this.lastPan) return; // a finger that only trembles moves nothing
+    if (this.mode === 'pan' || (this.mode === 'inspect' && (this.touch ? far : Math.hypot(p.x - this.start.x, p.y - this.start.y) > 6))) {
       if (this.mode === 'inspect') this.mode = 'pan';
+      if (this.touch && !this.moved && !this.lastPan) this.lastPan = p;
       const prev = this.lastPan ?? this.start;
       const nowT = performance.now(), dtv = Math.max(8, nowT - this.panT);
       this.panVx = 0.6 * this.panVx + 0.4 * ((p.x - prev.x) / dtv);
@@ -1132,41 +1162,6 @@ export class Editor {
     } else if (this.mode === 'none') this.clearHover();
   }
 
-  /** New hole: a drag starts at the tee and carries the green. False when the tee cannot stand where the finger landed. */
-  private startDraw(): boolean {
-    if (this.batch.size) return false;
-    if (!this.buildTee) {
-      const why = inBounds(this.game.world, this.startTile.x, this.startTile.y) ? endpointProblem(this.game.world, this.startTile, 'tee') : 'That is off the property.';
-      if (why) { this.game.notify('bad', why); return false; }
-      this.mark();
-      this.buildTee = { ...this.startTile };
-      this.overlay.buildTee = this.buildTee;
-      this.r.pulse(this.startTile.x + 0.5, this.startTile.y + 0.5);
-    }
-    this.mode = 'draw';
-    return true;
-  }
-  /** The green follows the finger; from the first spot that makes a hole on, it is an ordinary drag of the green's pin. */
-  private drawTo(p: Pt) {
-    const t = this.tileAt({ x: p.x, y: p.y - (this.touch ? BEND_LIFT : 0) });
-    this.overlay.exclude = exclusionZones(this.game.world, 'green');
-    this.overlay.buildLine = { from: this.buildTee!, to: t };
-    if (inBounds(this.game.world, t.x, t.y) && !endpointProblem(this.game.world, t, 'green')) {
-      const snap = this.snap();
-      this.buildCup = t;
-      if (!this.tryReplan()) {
-        this.overlay.exclude = null;
-        this.mode = 'handle';
-        this.beginDrag(p, { kind: 'cup', i: 0, tile: t }, this.touch);
-        const d = this.drag!;
-        d.snap = snap; d.grabOff = { x: 0, y: 0 }; d.moved = true; d.moveAt = -1e4; d.dirty = true;
-        return;
-      }
-      this.buildCup = null;
-    }
-    this.onChange();
-  }
-
   private up(e: PointerEvent) {
     const p = this.local(e);
     this.pointers.delete(e.pointerId);
@@ -1174,7 +1169,6 @@ export class Editor {
     if (this.mode === 'pinch') {
       if (this.pointers.size === 0) {
         this.mode = 'none';
-        if (!this.twoTap.moved && performance.now() - this.twoTap.t < 300 && (this.steps.length || this.proposal)) this.undo();
       }
       return;
     }
@@ -1186,9 +1180,14 @@ export class Editor {
       this.onChange();
       return;
     }
-    if (this.mode === 'draw') { // let go before there was room for a hole: the tee stays, the green is still to come
-      this.overlay.buildLine = null;
+    const pin = this.pressed;
+    this.pressed = null;
+    if (pin && !this.moved && this.mode !== 'paint' && this.overCanvas(e)) {
+      this.stopHold();
       this.mode = 'none';
+      if (pin.kind === 'mid') this.bendAt(pin.i, pin.tile);
+      else { this.held = { kind: pin.kind, i: pin.i }; this.selBend = pin.kind === 'bend' ? pin.i : -1; }
+      if (this.game.preferences.haptics) navigator.vibrate?.(14);
       this.onChange();
       return;
     }
@@ -1198,14 +1197,15 @@ export class Editor {
       const id = inBounds(w, t.x, t.y) ? w.zone[idx(w, t.x, t.y)] : 0;
       if (id && !this.proposal) { this.selectHole(id); this.setTool('bend'); this.keepInView(this.routePoints()); }
     }
-    if (this.mode === 'pan' && this.moved && e.pointerType !== 'mouse' && performance.now() - this.panT < 90 && Math.hypot(this.panVx, this.panVy) > 0.25) this.startGlide();
+    if (this.mode === 'pan' && this.moved && e.pointerType !== 'mouse' && performance.now() - this.panT < 60 && this.tool === 'inspect' && Math.hypot(this.panVx, this.panVy) > 0.25) this.startGlide();
     const over = this.overCanvas(e);
     if (this.mode === 'inspect' && !this.moved && !this.game.owner.active && e.pointerType !== 'mouse') {
       // double-tap the map to step in; a second double-tap steps out again
       const now = performance.now();
       if (now - this.lastTap.t < 320 && Math.hypot(p.x - this.lastTap.x, p.y - this.lastTap.y) < 28) {
         const zoomOut = this.r.cam.zoom > 1.3;
-        this.r.zoomAt(p.x, p.y, zoomOut ? 0.6 : 1.7, this.game.world);
+        const at = this.r.toWorld(p.x, p.y);
+        this.r.focus(at.x, at.y, this.r.cam.zoom * (zoomOut ? 0.65 : 1.45), this.game.world);
         this.lastTap.t = 0;
         this.mode = 'none';
         return;
@@ -1215,7 +1215,8 @@ export class Editor {
     if (this.mode === 'hold') {
       // A clean tap: stamp the brush once, or drop the tee/cup/dogleg/new-hole marker for review.
       this.stopHold();
-      if (over && this.isPaint) {
+      if (over && this.isPaint && !this.pen) this.game.notify('info', 'Tap Paint first, then draw with one finger.');
+      else if (over && this.isPaint) {
         this.startStroke(this.start);
         this.endStroke();
       } else if (over) this.commitPlace(this.startTile);
@@ -1474,6 +1475,13 @@ export class Editor {
           this.bGhost = lot ? { x: lot.x, y: lot.y, k: this.decorKind, sell: false } : { x: t.x - Math.floor((ITEMS[this.decorKind].w ?? 1) / 2), y: t.y - Math.floor((ITEMS[this.decorKind].h ?? 1) / 2), k: this.decorKind, sell: false };
         }
         this.syncGhost();
+        return;
+      }
+      if (this.touch) {
+        // by touch the first tap only shows it; a tap on the same spot, or Build, puts it there
+        const gh = this.bGhost;
+        if (gh && !gh.sell && gh.k === this.decorKind && Math.abs(gh.x - t.x) <= 1 && Math.abs(gh.y - t.y) <= 1) this.confirmGhost();
+        else { this.bGhost = { x: t.x, y: t.y, k: this.decorKind, sell: false }; this.syncGhost(); }
         return;
       }
       const r = toggleItem(this.game, t, this.decorKind);

@@ -114,6 +114,8 @@ async function boot() {
     renderer.focus(look.x, look.y, ui.mobile ? .5 : .6, game.world, true);
   }
 
+  // the clock was too quick for most: start at half speed, once, and leave the player's later choice alone
+  if (!game.preferences.calmPace) { game.preferences.calmPace = true; game.settings.speed = 0.5; game.dirtySave = true; }
   if (startNote) ui.toast(startNote, 'info');
   if (loaded?.recovered) ui.toast('Your previous save was recovered from the automatic backup.', 'info');
   // a returning player gets a short summary of what changed and what is worth doing (returns.ts); a quick reload just a toast

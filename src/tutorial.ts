@@ -54,7 +54,7 @@ interface Step {
 }
 
 const PHASES = 6;
-const HOLE_MORE = 'Tap the glowing spots, or any open ground. Once the tee and green are down you can drag the T or G marker and pick par 3, 4 or 5. Nothing is charged until you tap Build.';
+const HOLE_MORE = 'Tap the glowing spots, or any open ground. Once the tee and green are down you can tap the T or G marker, then drag it, and pick par 3, 4 or 5. Nothing is charged until you tap Build.';
 
 // ---- suggestions: helpful, never required ----
 /** The first hole the coach suggests, worked out once from the player's own clubhouse spot. */
